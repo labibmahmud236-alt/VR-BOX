@@ -37,6 +37,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
 import com.vrbox.player.core.AppPrefs
+import com.vrbox.player.core.CUSTOM_BACKGROUND_ID
 import com.vrbox.player.hand.HandObservation
 import com.vrbox.player.hand.HandTracker
 import com.vrbox.player.media.VideoRepository
@@ -73,6 +74,47 @@ class MainActivity : AppCompatActivity() {
     private var checkUpdateBtn: Button? = null
     private var pendingUpdateInstall: File? = null
 
+    // custom background picture
+    private var pendingPickBg = false
+    private var pickBgThenReturnToVr = false
+    private var bgStatusView: TextView? = null
+
+    private val bgPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            try {
+                contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } catch (_: Exception) {
+            }
+            prefs.customBgUri = uri.toString()
+            prefs.sceneId = CUSTOM_BACKGROUND_ID
+            Toast.makeText(this, "Background picture saved. It will show inside VR.", Toast.LENGTH_SHORT).show()
+            refreshBgStatus()
+            if (pickBgThenReturnToVr) {
+                pickBgThenReturnToVr = false
+                startActivity(Intent(this, VrActivity::class.java))
+            }
+        } else {
+            pickBgThenReturnToVr = false
+        }
+    }
+
+    private fun launchBgPicker() {
+        try {
+            bgPicker.launch(arrayOf("image/*"))
+        } catch (e: Exception) {
+            Toast.makeText(this, "Could not open the picture picker: ${e.message ?: "unknown error"}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun refreshBgStatus() {
+        val tv = bgStatusView ?: return
+        tv.text = if (!prefs.customBgUri.isNullOrBlank()) {
+            if (prefs.sceneId == CUSTOM_BACKGROUND_ID) "Background: your picture" else "Background: 360° scene (your picture is saved)"
+        } else {
+            "Background: 360° scene"
+        }
+    }
+
     private val permLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { _ ->
         refreshStatus()
         maybeRequestAllFiles()
@@ -96,12 +138,24 @@ class MainActivity : AppCompatActivity() {
         } else {
             showSetup()
         }
+        if (intent.getBooleanExtra(EXTRA_PICK_BG, false)) {
+            intent.removeExtra(EXTRA_PICK_BG)
+            pickBgThenReturnToVr = true
+            pendingPickBg = true
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         if (intent.getBooleanExtra(EXTRA_CALIBRATE, false)) {
             showCalibration()
+        }
+        if (intent.getBooleanExtra(EXTRA_PICK_BG, false)) {
+            intent.removeExtra(EXTRA_PICK_BG)
+            // Coming back from VR to pick a background picture: rebuild the 2D setup screen first.
+            showSetup()
+            pickBgThenReturnToVr = true
+            pendingPickBg = true
         }
     }
 
@@ -225,6 +279,26 @@ class MainActivity : AppCompatActivity() {
             topMargin = dp(10)
         })
 
+        // ---- background picture row ----
+        val bgRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val bPickBg = button("Choose background", 0xFF243152.toInt(), sizeSp = 14f).also {
+            it.setOnClickListener {
+                pickBgThenReturnToVr = false
+                launchBgPicker()
+            }
+        }
+        bgRow.addView(bPickBg, LinearLayout.LayoutParams(dp(170), dp(42)))
+        val bgStatus = textView("", 13f, 0xFF6F7C99.toInt()).apply { setPadding(dp(10), 0, 0, 0) }
+        bgStatusView = bgStatus
+        bgRow.addView(bgStatus, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        left.addView(bgRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(6)
+        })
+        refreshBgStatus()
+
         left.addView(textView("Permissions are asked only once, here. Inside VR no Android dialog can appear, so video access and all-files access are needed for browsing and deleting videos.", 13f, 0xFF6F7C99.toInt()).apply {
             setPadding(0, dp(8), 0, 0)
         })
@@ -238,11 +312,14 @@ class MainActivity : AppCompatActivity() {
 
         right.addView(textView("Hand control in VR", 18f, 0xFFF2F6FF.toInt(), true))
         val gestures = listOf(
+            "A mouse-arrow cursor shows where your hand points. It stays visible in the air in front of the camera, even away from a screen",
             "Pinch (thumb + index finger)  —  click",
-            "Pinch and move  —  scroll lists, drag sliders, pan web pages, seek videos",
+            "Pinch and move  —  drag sliders, scroll lists, pan web pages, seek videos",
+            "Two fingers up (index + middle) and move up / down  —  scroll in the air",
             "Open palm held 1 second  —  show or hide the menu",
             "Swipe left / right with an open hand  —  back / forward (browser) or previous / next (video)",
             "Closed fist held 1 second  —  recenter the view",
+            "Bluetooth mouse: move = pointer, left button = click / drag, wheel = scroll, right button = back",
             "No hand? Look at a button for 2 seconds  —  gaze cursor (turn it on in Settings)"
         )
         for (g in gestures) {
@@ -254,7 +331,8 @@ class MainActivity : AppCompatActivity() {
             "Videos: all folders including Download, thumbnails, search, sort, resume, subtitles (.srt), 2D / 3D SBS / 180° / 360°",
             "YouTube in the built-in Firefox engine (GeckoView)",
             "Browser: tabs, bookmarks, history, in-VR English + বাংলা keyboard, voice typing, Firefox extension manager",
-            "12 real 360° scenes (CC0 panoramas from Poly Haven), scene dim option",
+            "Backgrounds: 12 real 360° scenes (CC0 panoramas from Poly Haven) plus your own pictures from the phone",
+            "Multi-screen: open 1–3 floating screens around you, each with its own content; move and resize each screen with your hand or mouse",
             "Settings: lens distortion, eye distance, screen size, distance, curve, brightness, hand speed, left/right hand, camera frame rate"
         )
         for (f in features) {
@@ -332,6 +410,11 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         refreshStatus()
+        refreshBgStatus()
+        if (pendingPickBg) {
+            pendingPickBg = false
+            launchBgPicker()
+        }
         if (calibrationActive) startCalibrationCamera()
         // Check GitHub for a newer version on every launch; the update window opens if one exists.
         if (!autoUpdateChecked) {
@@ -624,6 +707,7 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         const val EXTRA_CALIBRATE = "calibrate"
+        const val EXTRA_PICK_BG = "pick_background"
     }
 }
 

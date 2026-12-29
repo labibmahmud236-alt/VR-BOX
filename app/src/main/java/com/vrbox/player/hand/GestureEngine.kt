@@ -32,6 +32,12 @@ class GestureEngine {
         var dragDx = 0f
         var dragDy = 0f
 
+        /** Two-finger scroll: finger moved up gives a positive value. */
+        var scrollDy = 0f
+        /** Cursor movement per frame (image units). */
+        var cursorDx = 0f
+        var cursorDy = 0f
+
         var palmToggle = false
         var fistToggle = false
         var swipe = Swipe.NONE
@@ -64,6 +70,10 @@ class GestureEngine {
     private var swipeTracking = false
 
     private var lastHandTime = 0L
+    private var prevCursorX = Float.NaN
+    private var prevCursorY = Float.NaN
+    private var twoFingerPrev = false
+    private var twoFingerLastY = 0f
 
     fun reset() {
         pinchDown = false
@@ -84,6 +94,9 @@ class GestureEngine {
         out.swipe = Swipe.NONE
         out.dragDx = 0f
         out.dragDy = 0f
+        out.scrollDy = 0f
+        out.cursorDx = 0f
+        out.cursorDy = 0f
 
         val fresh = obs != null && obs.found && now - obs.timeMs < 350
         out.handActive = fresh
@@ -105,6 +118,9 @@ class GestureEngine {
             out.pinchDown = false
             lastX = Float.NaN
             lastY = Float.NaN
+            prevCursorX = Float.NaN
+            prevCursorY = Float.NaN
+            twoFingerPrev = false
             palmStart = 0L
             fistStart = 0L
             swipeTracking = false
@@ -113,6 +129,26 @@ class GestureEngine {
 
         val x = obs.indexX
         val y = obs.indexY
+
+        // cursor movement (for last-input-wins against the mouse)
+        if (!prevCursorX.isNaN()) {
+            out.cursorDx = x - prevCursorX
+            out.cursorDy = y - prevCursorY
+        }
+        prevCursorX = x
+        prevCursorY = y
+
+        // ---------- two-finger scroll (index + middle up, move up / down in the air) ----------
+        if (obs.twoFinger && !pinchDown) {
+            if (twoFingerPrev) {
+                val dy = twoFingerLastY - y
+                if (abs(dy) < 0.20f) out.scrollDy = dy
+            }
+            twoFingerLastY = y
+            twoFingerPrev = true
+        } else {
+            twoFingerPrev = false
+        }
 
         // ---------- pinch: click / drag ----------
         val wasPinch = pinchDown

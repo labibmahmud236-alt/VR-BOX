@@ -10,6 +10,34 @@ ExoPlayer · Mozilla GeckoView (Firefox engine) · CameraX · minSdk 26 (Android
 
 ---
 
+## Version 1.2.0 changes
+
+* **Your own background pictures.** The Backgrounds page now has a **My picture / Add picture**
+  card. Pick any picture from the phone (photo picker) on the 2D setup screen (**Choose
+  background**) or from inside VR; it becomes the background behind the screens. The 12 built-in
+  360° scenes are still there, plus a **Scene dim** slider. Custom pictures are shown as a large
+  flat backdrop (stretched panoramas look wrong on a sphere); a 360° panorama still works best
+  as a built-in scene.
+* **Multi-screen (1–3 floating screens).** Home → **Multi-screen** opens a panel to open 1, 2 or
+  3 screens around you (side by side). Each screen is an independent app window (its own page:
+  Videos, Browser, YouTube, Backgrounds, Settings, Player), so you can e.g. keep the Browser on
+  the right and the file list on the left and look from one to the other. **Arrange mode** adds a
+  **Move screen** bar (drag to move it around you / up and down) and a **Size** corner (drag to
+  resize it or move it nearer / farther) on each screen, plus an **X** to close an extra screen.
+  Screen 0 still follows the Screen size / distance sliders in Settings. Layout is saved.
+* **Mouse-arrow pointer instead of a ring.** The cursor is now a mouse-pointer arrow. It is shown
+  whenever the hand is in front of the rear camera, also when you point at empty air (the arrow
+  floats in front of you along the hand ray), so you can see that the camera sees your hand. It
+  turns yellow while clicking.
+* **Air scroll.** Hold index + middle finger up (ring and little finger folded) and move your
+  hand up / down to scroll lists and web pages in the air. Pinch still clicks and pinch + move
+  drags (sliders, lists, web pages, seek).
+* **Bluetooth (or USB) mouse support.** Connect a mouse (Bluetooth settings), enter VR, and use
+  it without the camera: move = pointer, left button = click / pinch-drag, wheel = scroll lists /
+  web pages / video volume, right button = back. Hand and mouse work together — the device you
+  used last controls the pointer. The system mouse pointer is hidden; the VR arrow shows it.
+* Not device-tested, like the rest of the app — see the test status below.
+
 ## Version 1.1.0 changes
 
 * **Fixed: black VR screen.** ExoPlayer was called from the GL thread, which throws
@@ -29,8 +57,9 @@ ExoPlayer · Mozilla GeckoView (Firefox engine) · CameraX · minSdk 26 (Android
 
 **This project was compiled and packaged in a cloud build machine. It has NOT been run on a
 real phone or in a real VR box.** There was no device and no emulator available while it was
-written. Version 1.1.0 fixes the black-screen bugs reported from a real phone, but the fix was
-checked by code reading and a clean build only — not on a device. That means:
+written. Version 1.2.0 adds custom background pictures, multi-screen windows with move / resize
+handles, the arrow pointer, air scroll and Bluetooth mouse control — all checked by code reading
+and clean debug + release builds only, not on a device. That means:
 
 * The APK builds cleanly (`assembleDebug` / `assembleRelease` → `BUILD SUCCESSFUL`) and is signed.
 * Unit-level logic (finger geometry, pinch detection, smoothing, matrix math, repo parsing) was
@@ -76,6 +105,8 @@ Things most likely to need a tweak on a first device run, honestly:
 * **Hand calibration**: live rear-camera preview with the 21 hand landmarks, the raw index
   fingertip crosshair, "HAND DETECTED / NO HAND", pinch indicator and sliders for hand reach,
   hand speed and cursor smoothing. Saved permanently.
+* **Choose background**: pick a picture from the phone to use as the VR background (or keep the
+  built-in 360° scenes).
 * **Enter VR** button.
 * **In-app updater** (see "Updating the app" below): the app checks GitHub Releases on every
   launch. If a newer version is published, an "Update available" window opens with the release
@@ -84,27 +115,49 @@ Things most likely to need a tweak on a first device run, honestly:
   version number runs the same check on demand.
 
 ### Inside VR
-Everything below is drawn on a virtual screen in front of you and placed against the selected
-360° scene.
+Everything below is drawn on floating screens in front of you (1–3 of them) and placed against
+the selected background (360° scene or your own picture).
+
+**Pointer**: a **mouse-pointer arrow** shows where your hand (or mouse) points. The arrow is the
+cursor; it is visible in the air even when you are not pointing at a screen, so you can always
+see that the camera sees your hand. When no hand is visible for 2.5 s the HUD shows "HAND NOT
+DETECTED" and, if gaze fallback is enabled, looking at a button for 2 seconds clicks it.
 
 **Hand gestures** (rear camera, on-device, MediaPipe Hand Landmarker):
 
 | Gesture | Action |
 |---|---|
-| Point your index finger at a button | Move the cursor (smoothed) |
+| Point your index finger | Move the arrow pointer (smoothed), in the air or on a screen |
 | Pinch thumb + index | Click |
-| Pinch and move | Scroll lists, drag sliders, pan web pages, seek videos |
+| Pinch and move | Drag sliders, scroll lists, pan web pages, seek videos |
+| Two fingers up (index + middle), move up / down | Scroll lists and web pages in the air |
 | Open palm held 1 second | Show / hide the menu overlay |
 | Swipe left / right with an open hand | Browser: back / forward. Video: previous / next |
 | Closed fist held 1 second | Recenter the view |
 | Hold still and look at a button for 2 seconds | Gaze cursor click (optional toggle in Settings) |
 
-Hand tracking appears as a small "hand" indicator; when no hand is visible for 2.5 s the HUD
-shows "NO HAND — use gaze", and the cursor switches to head gaze (dwell 2 s) if gaze fallback is
-enabled. Left/right hand, cursor speed, sensitivity and smoothing are in Settings.
+**Mouse** (Bluetooth or USB mouse connected to the phone): the device you used last controls the
+pointer. Mouse: move = pointer, left button = click / drag, wheel = scroll (lists, web pages,
+video volume), right button = back. The Android mouse pointer is hidden; the VR arrow is shown.
 
-**Home** – big tiles: Videos, YouTube, Browser, 360° Scenes, Settings; plus a short "how to"
-card. Feed: current scene, clock, hand status, battery.
+**Home** – big tiles: Videos, YouTube, Browser, Backgrounds, Settings, Multi-screen, Hand setup,
+Exit VR; plus a short "how to" hint. Chips: current background, hand / mouse status, FPS.
+
+**Backgrounds** – the 12 built-in 360° scenes (`360° Scenes` tile is now `Backgrounds`), a
+**My picture** card for your own picture from the phone (Pick / Add picture), and the Scene dim
+slider. Custom pictures are shown on a large flat backdrop behind the screens.
+
+**Multi-screen** – Home → **Multi-screen**:
+* **1 / 2 / 3 Screens**: opens that many floating screens around you (preset positions left /
+  centre / right). Every screen is an independent app window: browse in one, watch a video in
+  another, open Settings or Backgrounds in the third. Look left / right with your head to see
+  them.
+* **Arrange mode**: while it is on, every screen shows a **Move screen** bar (top centre —
+  pinch + drag to move it around you and up / down), a **Size** corner (bottom right — pinch +
+  drag to make it bigger / smaller and nearer / farther) and, on extra screens, an **X** to close
+  it. **Finish layout** (bottom left) leaves arrange mode. Layout is saved between sessions.
+* Dialogs, the keyboard and the browser toolbar appear on the screen you are pointing at.
+* Screen 0 keeps following the **Screen size** / **Screen distance** sliders in Settings.
 
 **Videos (local)**
 * Scans all shared storage, including **Download** and every subfolder (Android 11+ media index
@@ -136,9 +189,10 @@ sign-in note above.
 * Page content is captured at up to 1280×720; the capture rate is reduced when the device is
   hot or battery is low.
 
-**360° Scenes** – 12 real equirectangular panoramas from Poly Haven (CC0 1.0), downscaled to
-4096×2048 and bundled in the APK, selectable at any time, plus a "Scene dim" slider so the UI
-stays readable. See "Scenes" below for honest notes on two of the titles.
+**360° Scenes / Backgrounds** – 12 real equirectangular panoramas from Poly Haven (CC0 1.0),
+downscaled to 4096×2048 and bundled in the APK, selectable at any time, plus the user's own
+picture (photo picker; saved as a content URI and shown on a flat backdrop) and a "Scene dim"
+slider so the UI stays readable. See "Scenes" below for honest notes on two of the titles.
 
 **Settings**
 * Lens distortion (0–150 %), eye distance (IPD 50–75 mm), screen size, screen distance,
@@ -286,14 +340,14 @@ All hand processing is on-device (MediaPipe). Nothing is sent anywhere by this a
 
 ```
 app/src/main/java/com/vrbox/player/
-  MainActivity.kt         2D setup, permissions, calibration overlay
-  VrActivity.kt           immersive GLSurfaceView host
-  core/AppPrefs.kt        all persisted settings
+  MainActivity.kt         2D setup, permissions, calibration overlay, background picture picker
+  VrActivity.kt           immersive GLSurfaceView host + Bluetooth mouse input
+  core/AppPrefs.kt        all persisted settings (incl. window layouts, custom background)
   hand/HandTracker.kt     CameraX + MediaPipe hand landmarks (background thread)
-  hand/GestureEngine.kt   pinch, drag, palm, fist, swipe, cursor mapping
+  hand/GestureEngine.kt   pinch, drag, two-finger scroll, palm, fist, swipe, cursor mapping
   vr/HeadTracker.kt       fused rotation-vector sensor, recenter
-  vr/VrRenderer.kt        stereo renderer, distortion, sphere/screen/OES shaders, cursor
-  vr/VrSession.kt         interaction state machine, page routing, overlays
+  vr/VrRenderer.kt        stereo renderer, 1–3 windows, distortion, sphere/backdrop/OES, arrow pointer
+  vr/VrSession.kt         interaction state machine, multi-window routing, overlays, mouse + hand
   vr/ScreenMesh.kt        flat ↔ curved quad grid + ray intersection
   ui/UiCanvas.kt, Icons.kt, Pages.kt   in-VR Canvas UI toolkit and pages
   media/VideoPlayer.kt, VideoRepository.kt   ExoPlayer + media library

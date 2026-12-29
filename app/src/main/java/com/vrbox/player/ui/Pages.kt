@@ -32,11 +32,18 @@ interface PageHost {
     fun videoThumb(item: VideoItem): Bitmap?
     fun requestSearch(current: String)
 
-    // scenes
+    // scenes + backgrounds
     fun scenes(): List<SceneInfo>
     fun sceneThumb(scene: SceneInfo): Bitmap?
     fun selectScene(id: String)
     fun currentSceneId(): String
+    fun hasCustomBackground(): Boolean
+    fun customBgThumb(): Bitmap?
+    /** Opens the phone's picture picker (leaves VR for a moment). */
+    fun pickBackgroundPicture()
+
+    // multi-screen
+    fun openScreens()
 
     // settings
     fun settingsChanged(handChanged: Boolean = false)
@@ -81,9 +88,9 @@ class HomePage(private val host: PageHost) {
         Tile("home.videos", "Videos", "Local videos, folders & downloads", Icon.VIDEO, 0xFF2C6BFF.toInt(), 0xFF3D7BFF.toInt(), 0xFFFFFFFF.toInt()),
         Tile("home.youtube", "YouTube", "Search, browse and play", Icon.YOUTUBE, 0xFF3A1622.toInt(), 0xFF4A1D2C.toInt(), 0xFFFFFFFF.toInt()),
         Tile("home.browser", "Browser", "Full web with extensions", Icon.GLOBE, 0xFF1C5A5A.toInt(), 0xFF2A7A72.toInt(), 0xFFFFFFFF.toInt()),
-        Tile("home.scenes", "360° Scenes", "12 environments around you", Icon.SCENES, 0xFF3B2A7A.toInt(), 0xFF5238A8.toInt(), 0xFFFFFFFF.toInt()),
+        Tile("home.scenes", "Backgrounds", "12 scenes + your own pictures", Icon.SCENES, 0xFF3B2A7A.toInt(), 0xFF5238A8.toInt(), 0xFFFFFFFF.toInt()),
         Tile("home.settings", "Settings", "Optics, screen, hands, camera", Icon.SETTINGS, 0xFF243152.toInt(), 0xFF2E3D66.toInt(), 0xFFDCE6FF.toInt()),
-        Tile("home.recenter", "Recenter", "Or hold a closed fist for 1 second", Icon.RECENTER, 0xFF1F2A44.toInt(), 0xFF28365A.toInt(), 0xFFDCE6FF.toInt()),
+        Tile("home.screens", "Multi-screen", "Open 1–3 screens, move and resize them", Icon.TABS, 0xFF1F2A44.toInt(), 0xFF28365A.toInt(), 0xFFDCE6FF.toInt()),
         Tile("home.calibrate", "Hand setup", "Range, speed, smoothing, camera view", Icon.TARGET, 0xFF1F2A44.toInt(), 0xFF28365A.toInt(), 0xFFDCE6FF.toInt()),
         Tile("home.exit", "Exit VR", "Back to the normal setup screen", Icon.EXIT, 0xFF4A1C22.toInt(), 0xFF63242C.toInt(), 0xFFFFD5D8.toInt())
     )
@@ -128,8 +135,8 @@ class HomePage(private val host: PageHost) {
         val fy = 628f
         ui.roundRect(margin, fy, 1280f - 2 * margin, 62f, 20f, 0x99131A2E.toInt())
         ui.text(
-            "Pinch = click   •   Pinch + move = scroll / drag   •   Open palm 1 s = menu   •   Swipe ← → = back / forward   •   Fist 1 s = recenter",
-            margin + 24f, fy + 38f, 20f, Theme.TEXT_DIM, false, Align.LEFT, 1280f - 2 * margin - 48f
+            "Pinch = click  •  Pinch + move = drag / scroll  •  Two fingers up + move = scroll  •  Palm 1 s = menu  •  Swipe ← → = back / forward  •  Mouse works too",
+            margin + 24f, fy + 38f, 19f, Theme.TEXT_DIM, false, Align.LEFT, 1280f - 2 * margin - 48f
         )
         dirty = false
     }
@@ -141,6 +148,7 @@ class HomePage(private val host: PageHost) {
             "home.browser" -> host.goBrowser("https://www.google.com/")
             "home.scenes" -> host.goScenes()
             "home.settings" -> host.goSettings()
+            "home.screens" -> host.openScreens()
             "home.recenter" -> host.recenter()
             "home.calibrate" -> host.openCalibration()
             "home.exit" -> host.exitVr()
@@ -416,8 +424,8 @@ class ScenesPage(private val host: PageHost) {
         ui.backgroundGradient()
 
         ui.iconButton("scenes.back", 36f, 24f, 76f, 76f, Icon.BACK)
-        ui.text("360° Scenes", 132f, 62f, 36f, Theme.TEXT, true)
-        ui.text("Tap a scene to move there instantly", 133f, 92f, 20f, Theme.TEXT_DIM)
+        ui.text("Backgrounds", 132f, 62f, 36f, Theme.TEXT, true)
+        ui.text("Tap a picture to change the place around you instantly", 133f, 92f, 20f, Theme.TEXT_DIM, false, Align.LEFT, 560f)
 
         // Scene dim slider in the header
         dimValue = host.prefs.sceneDim
@@ -435,38 +443,72 @@ class ScenesPage(private val host: PageHost) {
 
         val scenes = host.scenes()
         val current = host.currentSceneId()
-        val margin = 32f
-        val gapX = 16f
-        val gapY = 16f
-        val cardW = (1280f - 2 * margin - 3 * gapX) / 4f
-        val thumbH = cardW / 2f
-        val cardH = thumbH + 46f
-        val top = 130f
+        val hasCustom = host.hasCustomBackground()
+        val margin = 26f
+        val gapX = 12f
+        val gapY = 10f
+        val cols = 5
+        val cardW = (1280f - 2 * margin - (cols - 1) * gapX) / cols
+        val thumbH = cardW * 0.48f
+        val cardH = thumbH + 40f
+        val top = 122f
+
+        // Card 0: the user's own picture from the phone
+        run {
+            val x = margin
+            val y = top
+            val selected = current == com.vrbox.player.core.CUSTOM_BACKGROUND_ID
+            ui.roundRect(x, y, cardW, cardH, 18f, if (selected) 0xFF22386E.toInt() else Theme.PANEL)
+            val bmp = if (hasCustom) host.customBgThumb() else null
+            if (bmp != null) {
+                ui.imageRound(bmp, x + 5f, y + 5f, cardW - 10f, thumbH, 13f)
+            } else {
+                ui.roundRect(x + 5f, y + 5f, cardW - 10f, thumbH, 13f, 0xFF0E1526.toInt())
+                Icons.draw(ui.canvas, Icon.PLUS, x + cardW / 2f, y + 5f + thumbH / 2f, 42f, 0xFF8FB4FF.toInt(), ui.paintForIcons())
+            }
+            ui.text(if (hasCustom) "My picture" else "Add picture", x + 12f, y + thumbH + 27f, 20f, Theme.TEXT, true, Align.LEFT, cardW - 92f)
+            if (selected) {
+                ui.roundRectStroke(x + 2f, y + 2f, cardW - 4f, cardH - 4f, 18f, Theme.ACCENT, 4f)
+                val cw = ui.measure("NOW", 15f, true) + 18f
+                ui.roundRect(x + cardW - cw - 10f, y + 11f, cw, 24f, 12f, Theme.ACCENT)
+                ui.text("NOW", x + cardW - cw / 2f - 10f, y + 28f, 15f, Theme.TEXT, true, Align.CENTER)
+            }
+            val bw = 76f
+            ui.roundRect(x + cardW - bw - 8f, y + thumbH + 8f, bw, 26f, 13f, 0xEE1B2A4A.toInt())
+            ui.roundRectStroke(x + cardW - bw - 7f, y + thumbH + 9f, bw - 2f, 24f, 13f, Theme.ACCENT, 1.5f)
+            ui.text("Pick", x + cardW - bw / 2f - 8f, y + thumbH + 27f, 16f, Theme.TEXT, true, Align.CENTER)
+            ui.hit("scene:${com.vrbox.player.core.CUSTOM_BACKGROUND_ID}", x, y, cardW, cardH)
+            ui.hit("scenes.pick", x + cardW - bw - 12f, y + thumbH + 2f, bw + 8f, 38f)
+        }
+
         for ((i, s) in scenes.withIndex()) {
-            val col = i % 4
-            val row = i / 4
+            val idx = i + 1
+            val col = idx % cols
+            val row = idx / cols
             val x = margin + col * (cardW + gapX)
             val y = top + row * (cardH + gapY)
             val selected = s.id == current
-            ui.roundRect(x, y, cardW, cardH, 20f, if (selected) 0xFF22386E.toInt() else Theme.PANEL)
+            ui.roundRect(x, y, cardW, cardH, 18f, if (selected) 0xFF22386E.toInt() else Theme.PANEL)
             val bmp = host.sceneThumb(s)
             if (bmp != null) {
-                ui.imageRound(bmp, x + 6f, y + 6f, cardW - 12f, thumbH, 15f)
+                ui.imageRound(bmp, x + 5f, y + 5f, cardW - 10f, thumbH, 13f)
             } else {
-                ui.roundRect(x + 6f, y + 6f, cardW - 12f, thumbH, 15f, 0xFF0E1526.toInt())
+                ui.roundRect(x + 5f, y + 5f, cardW - 10f, thumbH, 13f, 0xFF0E1526.toInt())
             }
-            ui.text(s.title, x + 16f, y + thumbH + 32f, 23f, Theme.TEXT, true, Align.LEFT, cardW - 32f)
+            ui.text(s.title, x + 12f, y + thumbH + 27f, 19f, Theme.TEXT, true, Align.LEFT, cardW - 24f)
             if (selected) {
-                ui.roundRectStroke(x + 2f, y + 2f, cardW - 4f, cardH - 4f, 20f, Theme.ACCENT, 4f)
-                val cw = ui.measure("NOW", 16f, true) + 22f
-                ui.roundRect(x + cardW - cw - 14f, y + 14f, cw, 28f, 14f, Theme.ACCENT)
-                ui.text("NOW", x + cardW - cw / 2f - 14f, y + 34f, 16f, Theme.TEXT, true, Align.CENTER)
+                ui.roundRectStroke(x + 2f, y + 2f, cardW - 4f, cardH - 4f, 18f, Theme.ACCENT, 4f)
+                val cw = ui.measure("NOW", 15f, true) + 18f
+                ui.roundRect(x + cardW - cw - 10f, y + 11f, cw, 24f, 12f, Theme.ACCENT)
+                ui.text("NOW", x + cardW - cw / 2f - 10f, y + 28f, 15f, Theme.TEXT, true, Align.CENTER)
             }
             ui.hit("scene:${s.id}", x, y, cardW, cardH)
         }
 
-        ui.iconButton("scenes.calibrate", 1064f, 610f, 180f, 76f, Icon.TARGET, "Calibrate")
-        ui.button("scenes.done", 860f, 622f, 190f, 62f, "Done", Theme.BTN_PRIMARY, 26f, Icon.CHECK)
+        val by = 640f
+        ui.iconButton("scenes.calibrate", 1064f, by, 180f, 60f, Icon.TARGET, "Calibrate")
+        ui.button("scenes.done", 860f, by, 190f, 60f, "Done", Theme.BTN_PRIMARY, 24f, Icon.CHECK)
+        ui.button("scenes.pick", 660f, by, 190f, 60f, "Add picture", Theme.BTN_SECONDARY, 22f, Icon.PLUS)
         dirty = false
     }
 
@@ -474,6 +516,7 @@ class ScenesPage(private val host: PageHost) {
         when {
             id == "scenes.back" || id == "scenes.done" -> host.goHome()
             id == "scenes.calibrate" -> host.openCalibration()
+            id == "scenes.pick" -> host.pickBackgroundPicture()
             id.startsWith("scene:") -> host.selectScene(id.removePrefix("scene:"))
         }
     }

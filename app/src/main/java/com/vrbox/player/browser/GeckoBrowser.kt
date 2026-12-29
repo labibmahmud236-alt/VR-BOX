@@ -12,6 +12,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -407,6 +408,49 @@ class GeckoBrowser(private val activity: Activity, private val prefs: AppPrefs) 
         if (touchDownTime != 0L) {
             sendTouch(MotionEvent.ACTION_CANCEL, 0f, 0f, touchDownTime)
             touchDownTime = 0L
+        }
+    }
+
+    /**
+     * Mouse-wheel / air scroll. [dyPx] > 0 scrolls the page down, < 0 scrolls up.
+     * Sends a scroll event to the off-screen GeckoView.
+     */
+    fun scrollBy(dxPx: Float, dyPx: Float) {
+        val dx = if (dxPx == 0f) 0f else dxPx * 0.05f
+        val dy = if (dyPx == 0f) 0f else dyPx * 0.05f
+        mainHandler.post {
+            try {
+                val now = SystemClock.uptimeMillis()
+                val props = MotionEvent.PointerProperties().apply {
+                    id = 0
+                    toolType = MotionEvent.TOOL_TYPE_MOUSE
+                }
+                val coords = MotionEvent.PointerCoords().apply {
+                    x = width / 2f
+                    y = height / 2f
+                    setAxisValue(MotionEvent.AXIS_VSCROLL, -dy)
+                    setAxisValue(MotionEvent.AXIS_HSCROLL, -dx)
+                }
+                val ev = MotionEvent.obtain(
+                    now, now, MotionEvent.ACTION_SCROLL, 1,
+                    arrayOf(props), arrayOf(coords),
+                    0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_MOUSE, 0
+                )
+                val gv = geckoView
+                val handled = if (gv != null) gv.dispatchGenericMotionEvent(ev) else false
+                if (!handled) {
+                    // Fallback: let the pan-zoom controller try the same scroll event.
+                    currentTab()?.session?.let { s ->
+                        try {
+                            s.panZoomController.onTouchEvent(ev)
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+                ev.recycle()
+            } catch (e: Exception) {
+                Log.w(TAG, "scroll", e)
+            }
         }
     }
 

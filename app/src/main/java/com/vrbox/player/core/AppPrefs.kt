@@ -2,6 +2,7 @@ package com.vrbox.player.core
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.vrbox.player.vr.WindowLayout
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -95,10 +96,69 @@ class AppPrefs(context: Context) {
         get() = sp.getBoolean("camera_notice", false)
         set(v) = sp.edit().putBoolean("camera_notice", v).apply()
 
+    // ---- multi-screen windows ----
+    /** How many floating windows are open (1..3). */
+    var windowCount: Int
+        get() = sp.getInt("win_count", 1).coerceIn(1, MAX_WINDOWS)
+        set(v) = sp.edit().putInt("win_count", v.coerceIn(1, MAX_WINDOWS)).apply()
+
+    /** Position / size of each window. Missing entries fall back to presets. */
+    fun windowLayouts(): List<WindowLayout> {
+        val defaults = defaultLayouts()
+        val out = ArrayList<WindowLayout>()
+        out.addAll(defaults)
+        try {
+            val raw = sp.getString("win_layouts", null)
+            if (raw != null) {
+                val arr = JSONArray(raw)
+                for (i in 0 until minOf(arr.length(), MAX_WINDOWS)) {
+                    val o = arr.getJSONObject(i)
+                    out[i] = WindowLayout(
+                        yawDeg = o.optDouble("yaw", defaults[i].yawDeg.toDouble()).toFloat(),
+                        yOffsetM = o.optDouble("y", defaults[i].yOffsetM.toDouble()).toFloat(),
+                        sizeM = o.optDouble("size", defaults[i].sizeM.toDouble()).toFloat(),
+                        distanceM = o.optDouble("dist", defaults[i].distanceM.toDouble()).toFloat()
+                    )
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return out
+    }
+
+    fun setWindowLayouts(list: List<WindowLayout>) {
+        val arr = JSONArray()
+        for (i in 0 until minOf(list.size, MAX_WINDOWS)) {
+            val l = list[i]
+            arr.put(
+                JSONObject()
+                    .put("yaw", l.yawDeg.toDouble())
+                    .put("y", l.yOffsetM.toDouble())
+                    .put("size", l.sizeM.toDouble())
+                    .put("dist", l.distanceM.toDouble())
+            )
+        }
+        sp.edit().putString("win_layouts", arr.toString()).apply()
+    }
+
+    /** Presets for 1, 2 and 3 screens. Slot 0 follows the screen size / distance settings. */
+    fun defaultLayouts(): List<WindowLayout> {
+        val main = WindowLayout(0f, 0f, screenSizeM, screenDistanceM)
+        val side = WindowLayout(34f, 0f, 1.3f, 2.5f)
+        val left = WindowLayout(-34f, 0f, 1.3f, 2.5f)
+        return listOf(main, side, left)
+    }
+
     // ---- content ----
+    /** Built-in scene id, or [CUSTOM_BACKGROUND_ID] when a phone picture is the background. */
     var sceneId: String
         get() = sp.getString("scene_id", "cozy_theater") ?: "cozy_theater"
         set(v) = sp.edit().putString("scene_id", v).apply()
+
+    /** Content URI (as text) of the user's own background picture. */
+    var customBgUri: String?
+        get() = sp.getString("custom_bg_uri", null)
+        set(v) = sp.edit().putString("custom_bg_uri", v).apply()
 
     /** 0 = 2D, 1 = 3D side-by-side, 2 = 180°, 3 = 360°. */
     var videoMode: Int
@@ -146,3 +206,6 @@ class AppPrefs(context: Context) {
 }
 
 data class Bookmark(val title: String, val url: String)
+
+const val CUSTOM_BACKGROUND_ID = "__custom__"
+const val MAX_WINDOWS = 3

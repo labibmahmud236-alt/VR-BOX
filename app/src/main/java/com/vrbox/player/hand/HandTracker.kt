@@ -40,6 +40,8 @@ class HandObservation(
     val pinchRatio: Float,
     val palmOpen: Boolean,
     val fist: Boolean,
+    /** Index + middle finger extended, ring + little finger folded (scroll gesture). */
+    val twoFinger: Boolean,
     /** 0 = user's left hand, 1 = user's right hand. */
     val handedness: Int,
     /** 21 landmarks x, y (normalised), empty when no hand. */
@@ -208,7 +210,7 @@ class HandTracker(private val context: Context) {
             val obs = HandObservation(
                 timeMs = now, found = false,
                 indexX = smoothX, indexY = smoothY, rawIndexX = smoothX, rawIndexY = smoothY,
-                pinchRatio = 9f, palmOpen = false, fist = false, handedness = -1, landmarks = FloatArray(0)
+                pinchRatio = 9f, palmOpen = false, fist = false, twoFinger = false, handedness = -1, landmarks = FloatArray(0)
             )
             latest = obs
             listener?.onObservation(obs)
@@ -251,13 +253,16 @@ class HandTracker(private val context: Context) {
         // Fingers extended when the tip is clearly farther from the wrist than the PIP joint.
         val tips = intArrayOf(8, 12, 16, 20)
         val pips = intArrayOf(6, 10, 14, 18)
+        val ext = BooleanArray(4)
         var extended = 0
         for (k in 0 until 4) {
-            if (dist(tips[k], 0) > dist(pips[k], 0) * 1.12f) extended++
+            ext[k] = dist(tips[k], 0) > dist(pips[k], 0) * 1.12f
+            if (ext[k]) extended++
         }
         val thumbExtended = dist(4, 17) > dist(2, 17) * 1.05f && dist(4, 5) > handScale * 0.45f
         val palmOpen = extended >= 4 && thumbExtended
         val fist = extended == 0 && dist(4, 0) < handScale * 1.35f && dist(8, 0) < handScale * 1.25f
+        val twoFinger = ext[0] && ext[1] && !ext[2] && !ext[3]
 
         val rawX = flat[8 * 2]
         val rawY = flat[8 * 2 + 1]
@@ -284,6 +289,7 @@ class HandTracker(private val context: Context) {
             pinchRatio = pinchRatio,
             palmOpen = palmOpen,
             fist = fist,
+            twoFinger = twoFinger,
             handedness = if (chosenIsRight) 1 else 0,
             landmarks = flat
         )

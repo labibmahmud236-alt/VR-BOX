@@ -5,8 +5,10 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.SurfaceTexture
 import android.media.Image
+import android.net.Uri
 import android.opengl.GLES30
 import android.opengl.GLES11Ext
 import android.opengl.GLSurfaceView
@@ -14,6 +16,7 @@ import android.opengl.GLUtils
 import android.opengl.Matrix
 import android.util.Log
 import com.vrbox.player.core.AppPrefs
+import com.vrbox.player.core.MAX_WINDOWS
 import java.util.concurrent.Executors
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
@@ -27,13 +30,14 @@ import kotlin.math.tan
 /**
  * Stereo VR renderer.
  *
- * Pass 1 renders each eye into an off-screen texture: the 360° scene sphere, the floating
- * screen (UI page / video / browser), the overlay layer and the cursor.
+ * Pass 1 renders each eye into an off-screen texture: the background (360° scene sphere or a
+ * flat custom picture), up to three floating windows (each with its own placement, size and
+ * content: app UI / video / browser), the overlay layer and the pointer.
  * Pass 2 blits both eye textures to the screen with barrel (lens) distortion correction and
  * the brightness setting.
  *
- * Eye separation, lens distortion, screen size / distance / curvature come from [AppPrefs]
- * and apply live.
+ * Eye separation, lens distortion, brightness come from [AppPrefs]; window placement comes
+ * from [setWindowLayouts] (owned by the session, persisted in AppPrefs).
  */
 class VrRenderer(
     private val context: Context,
@@ -52,28 +56,38 @@ class VrRenderer(
     var delegate: Delegate? = null
 
     // ---- state written by VrSession (all on the GL thread) ----
-    private var contentKind = CONTENT_UI
-    private var videoSbs = false
-    private var videoFlip = false
+    private val contentKind = IntArray(MAX_WINDOWS) { CONTENT_UI }
+    private val videoSbs = BooleanArray(MAX_WINDOWS)
+    private val videoFlip = BooleanArray(MAX_WINDOWS)
+    private var windowCount = 1
+    private var layouts: List<WindowLayout> = List(MAX_WINDOWS) { WindowLayout() }
     private var overlayVisible = false
+    private var overlaySlot = 0
     private var cursorVisible = false
-    private var cursorU = 0.5f
-    private var cursorV = 0.5f
+    private var cursorWx = 0f
+    private var cursorWy = 0f
+    private var cursorWz = -2.5f
     private var cursorDwell = 0f
+    private var cursorPressed = false
     private val videoMatrix = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
 
-    private var pendingContent: Bitmap? = null
-    private var contentDirty = false
+    private val pendingContent = arrayOfNulls<Bitmap>(MAX_WINDOWS)
+    private val contentDirty = BooleanArray(MAX_WINDOWS)
     private var pendingOverlay: Bitmap? = null
     private var overlayDirty = false
 
-    private var sceneRequested = ""
+    @Volatile private var sceneRequestedId = ""
+    @Volatile private var sceneRequestedFile: String? = null
+    @Volatile private var sceneRequestedUri: String? = null
     private var sceneLoadedId = ""
-    @Volatile private var pendingSceneBitmap: Bitmap? = null
-    @Volatile private var pendingSceneId: String? = null
+    private var sceneIsFlat = false
+    private var sceneAspect = 16f / 9f
+    private class DecodedScene(val id: String, val bitmap: Bitmap, val flat: Boolean, val aspect: Float)
+    @Volatile private var pendingScene: DecodedScene? = null
     private val ioExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "vrbox-scene") }
-    private val mesh = ScreenMesh()
-    private var screenVboDirty = true
+    private val meshes = Array(MAX_WINDOWS) { ScreenMesh() }
+    private val screenVboDirty = BooleanArray(MAX_WINDOWS) { true }
+    private var backdropVboDirty = true
 
     // ------------------------------------------------------------------ GL objects
     private var glReady = false
@@ -94,16 +108,18 @@ class VrRenderer(
     private var sphereVbo = 0
     private var sphereIbo = 0
     private var sphereIndexCount = 0
-    private var screenVbo = 0
+    private val screenVbo = IntArray(MAX_WINDOWS)
+    private var backdropVbo = 0
     private var cursorVbo = 0
     private var distortVbo = 0
 
     private var sceneTex = 0
-    private var contentTex = 0
     private var overlayTex = 0
     private var browserTex = 0
     private var videoTex = 0
+    private val uiTex = IntArray(MAX_WINDOWS)
     private var cursorTex = 0
+    private var cursorDownTex = 0
     private var dwellTex = 0
     private var browserTexW = 0
     private var browserTexH = 0
@@ -117,9 +133,13 @@ class VrRenderer(
     private val eyeView = FloatArray(16)
     private val mvp = FloatArray(16)
     private val tmp = FloatArray(16)
+    private val model = FloatArray(16)
+    private val eyeModel = FloatArray(16)
+    private val winMvp = FloatArray(16)
     private val identity = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
     private val cursorVerts = FloatArray(4 * 5)
     private var lastDwellDrawn = -1f
+    private var lastCursorTex = -1
     private var frameCount = 0
     private var fpsWindowStart = 0L
     @Volatile var renderFps: Float = 0f
@@ -128,18 +148,48 @@ class VrRenderer(
 
     // ------------------------------------------------------------------ GlPort
 
-    override fun raycast(ox: Float, oy: Float, oz: Float, dx: Float, dy: Float, dz: Float): ScreenHit? {
-        val w = prefs.screenSizeM
+    private fun count(): Int = windowCount.coerceIn(1, MAX_WINDOWS)
+
+    private fun updateMesh(slot: Int): ScreenMesh {
+        val l = layouts.getOrElse(slot) { WindowLayout() }
+        val w = l.sizeM.coerceIn(0.5f, 5f)
         val h = w * 9f / 16f
-        if (mesh.rebuild(w, h, prefs.screenCurve, prefs.screenDistanceM)) {
-            screenVboDirty = true
+        val m = meshes[slot]
+        if (m.rebuild(w, h, prefs.screenCurve, l.distanceM.coerceIn(0.6f, 12f))) {
+            screenVboDirty[slot] = true
         }
-        return mesh.raycast(ox, oy, oz, dx, dy, dz)
+        return m
     }
 
-    override fun uploadContentBitmap(bmp: Bitmap) {
-        pendingContent = bmp
-        contentDirty = true
+    override fun raycast(ox: Float, oy: Float, oz: Float, dx: Float, dy: Float, dz: Float): ScreenHit? {
+        var best: ScreenHit? = null
+        for (slot in 0 until count()) {
+            val l = layouts.getOrElse(slot) { WindowLayout() }
+            val m = updateMesh(slot)
+            val yaw = Math.toRadians(l.yawDeg.toDouble()).toFloat()
+            val c = cos(yaw)
+            val s = sin(yaw)
+            // Into the window's own frame: undo yaw and the vertical offset.
+            val lox = c * ox + s * oz
+            val loy = oy - l.yOffsetM
+            val loz = -s * ox + c * oz
+            val ldx = c * dx + s * dz
+            val ldy = dy
+            val ldz = -s * dx + c * dz
+            val h = m.raycast(lox, loy, loz, ldx, ldy, ldz) ?: continue
+            val wx = ox + dx * h.distance
+            val wy = oy + dy * h.distance
+            val wz = oz + dz * h.distance
+            val sh = ScreenHit(h.u, h.v, h.distance, floatArrayOf(wx, wy, wz), slot)
+            if (best == null || sh.distance < best.distance) best = sh
+        }
+        return best
+    }
+
+    override fun uploadContentBitmap(slot: Int, bmp: Bitmap) {
+        if (slot !in 0 until MAX_WINDOWS) return
+        pendingContent[slot] = bmp
+        contentDirty[slot] = true
     }
 
     override fun uploadOverlayBitmap(bmp: Bitmap) {
@@ -147,23 +197,41 @@ class VrRenderer(
         overlayDirty = true
     }
 
-    override fun setScene(id: String, file: String) {
+    override fun setOverlaySlot(slot: Int) {
+        overlaySlot = slot.coerceIn(0, MAX_WINDOWS - 1)
+    }
+
+    override fun setWindowLayouts(layouts: List<WindowLayout>) {
+        val out = ArrayList<WindowLayout>(MAX_WINDOWS)
+        for (i in 0 until MAX_WINDOWS) out.add(layouts.getOrElse(i) { WindowLayout() })
+        this.layouts = out
+    }
+
+    override fun setScene(id: String, file: String?, uri: String?) {
         if (id == sceneLoadedId && sceneLoadedId.isNotEmpty()) return
-        if (id == sceneRequested) return
-        sceneRequested = id
+        if (id == sceneRequestedId && file == sceneRequestedFile && uri == sceneRequestedUri) return
+        sceneRequestedId = id
+        sceneRequestedFile = file
+        sceneRequestedUri = uri
         ioExecutor.execute {
             try {
-                var bmp = decodeScene(file, 1)
-                if (bmp == null) bmp = decodeScene(file, 2)
+                var bmp: Bitmap? = null
+                if (uri != null) {
+                    bmp = decodeUri(uri)
+                } else if (file != null) {
+                    bmp = decodeScene(file, 1)
+                    if (bmp == null) bmp = decodeScene(file, 2)
+                }
                 if (bmp != null) {
-                    pendingSceneId = id
-                    pendingSceneBitmap = bmp
-                    Log.i(TAG, "Scene decoded: $id ${bmp.width}x${bmp.height}")
+                    val flat = uri != null
+                    val aspect = bmp.width.toFloat() / bmp.height.coerceAtLeast(1)
+                    pendingScene = DecodedScene(id, bmp, flat, aspect)
+                    Log.i(TAG, "Scene decoded: $id ${bmp.width}x${bmp.height} flat=$flat")
                 } else {
-                    Log.w(TAG, "Scene decode returned null: $file")
+                    Log.w(TAG, "Scene decode returned null: ${file ?: uri}")
                 }
             } catch (e: Throwable) {
-                Log.w(TAG, "Scene load failed: $file", e)
+                Log.w(TAG, "Scene load failed: ${file ?: uri}", e)
             }
         }
     }
@@ -177,21 +245,46 @@ class VrRenderer(
         return context.assets.open(file).use { BitmapFactory.decodeStream(it, null, opts) }
     }
 
-    override fun setContentKind(kind: Int, sbs: Boolean, flip: Boolean) {
-        contentKind = kind
-        videoSbs = sbs
-        videoFlip = flip
+    /** Decodes a user picture (content URI) downscaled to at most 4096 px on the long side. */
+    private fun decodeUri(uriText: String): Bitmap? {
+        val uri = Uri.parse(uriText)
+        val resolver = context.contentResolver
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+        while (maxDim / sample > 4096) sample *= 2
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+            inScaled = false
+        }
+        return try {
+            resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+        } catch (_: OutOfMemoryError) {
+            null
+        }
+    }
+
+    override fun setContentKind(slot: Int, kind: Int, sbs: Boolean, flip: Boolean) {
+        if (slot !in 0 until MAX_WINDOWS) return
+        contentKind[slot] = kind
+        videoSbs[slot] = sbs
+        videoFlip[slot] = flip
     }
 
     override fun setOverlayVisible(visible: Boolean) {
         overlayVisible = visible
     }
 
-    override fun setCursor(visible: Boolean, u: Float, v: Float, dwell: Float) {
+    override fun setCursor(visible: Boolean, wx: Float, wy: Float, wz: Float, dwell: Float, pressed: Boolean) {
         cursorVisible = visible
-        cursorU = u
-        cursorV = v
+        cursorWx = wx
+        cursorWy = wy
+        cursorWz = wz
         cursorDwell = dwell
+        cursorPressed = pressed
     }
 
     override fun setVideoMatrix(m: FloatArray) {
@@ -309,22 +402,31 @@ class VrRenderer(
         sphereVbo = GlUtil.newBuffer(); GlUtil.uploadFloatBuffer(sphereVbo, data)
         sphereIbo = GlUtil.newBuffer(); GlUtil.uploadShortIndices(sphereIbo, idx)
 
-        screenVbo = GlUtil.newBuffer()
+        for (i in 0 until MAX_WINDOWS) {
+            screenVbo[i] = GlUtil.newBuffer()
+            screenVboDirty[i] = true
+        }
+        backdropVbo = GlUtil.newBuffer()
+        backdropVboDirty = true
         cursorVbo = GlUtil.newBuffer()
         distortVbo = GlUtil.newBuffer()
         GlUtil.uploadFloatBuffer(distortVbo, floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f))
 
         // Textures
         sceneTex = GlUtil.genTexture()
-        contentTex = GlUtil.genTexture()
         overlayTex = GlUtil.genTexture()
         browserTex = GlUtil.genTexture()
         cursorTex = GlUtil.genTexture()
+        cursorDownTex = GlUtil.genTexture()
         dwellTex = GlUtil.genTexture()
         videoTex = GlUtil.genTexture()
+        for (i in 0 until MAX_WINDOWS) uiTex[i] = GlUtil.genTexture()
         browserTexW = 0; browserTexH = 0
         sceneLoadedId = ""
-        sceneRequested = ""
+        sceneRequestedId = ""
+        sceneRequestedFile = null
+        sceneRequestedUri = null
+        pendingScene = null
         browserFrameSeen = false
 
         // Scene texture defaults (filled in when a scene is uploaded)
@@ -338,7 +440,10 @@ class VrRenderer(
         val clear = java.nio.ByteBuffer.allocateDirect(16 * 8 * 4).also { it.put(0, 0x4A.toByte()); it.put(1, 0x3A.toByte()); it.put(2, 0x2A.toByte()); it.put(3, 0xFF.toByte()) }
         GLES30.glTexSubImage2D(GLES30.GL_TEXTURE_2D, 0, 0, 0, 16, 8, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, clear)
 
-        for (t in intArrayOf(contentTex, overlayTex, browserTex, cursorTex, dwellTex)) {
+        val plain = ArrayList<Int>()
+        plain.add(overlayTex); plain.add(browserTex); plain.add(cursorTex); plain.add(cursorDownTex); plain.add(dwellTex)
+        for (t in uiTex) plain.add(t)
+        for (t in plain) {
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, t)
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
@@ -348,8 +453,10 @@ class VrRenderer(
         }
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
 
-        // Cursor + dwell textures
-        uploadSimpleBitmap(cursorTex, makeCursorBitmap())
+        // Pointer + dwell textures
+        uploadSimpleBitmap(cursorTex, makeCursorBitmap(false))
+        uploadSimpleBitmap(cursorDownTex, makeCursorBitmap(true))
+        lastCursorTex = -1
         lastDwellDrawn = -1f
         uploadSimpleBitmap(dwellTex, makeDwellBitmap(0f))
 
@@ -362,8 +469,10 @@ class VrRenderer(
             Log.w(TAG, "video surface attach failed", e)
         }
 
-        contentDirty = false
-        pendingContent = null
+        for (i in 0 until MAX_WINDOWS) {
+            contentDirty[i] = false
+            pendingContent[i] = null
+        }
         overlayDirty = false
         pendingOverlay = null
         // Textures are empty after (re)creation; the session re-sends its bitmaps and the scene.
@@ -423,23 +532,32 @@ class VrRenderer(
 
     // ------------------------------------------------------------------ cursor textures
 
-    private fun makeCursorBitmap(): Bitmap {
+    /** Mouse-pointer arrow. The tip (hotspot) sits exactly at the bitmap centre. */
+    private fun makeCursorBitmap(pressed: Boolean): Bitmap {
         val s = 128
         val bmp = Bitmap.createBitmap(s, s, Bitmap.Config.ARGB_8888)
         val c = Canvas(bmp)
         val p = Paint(Paint.ANTI_ALIAS_FLAG)
+        val k = 0.86f
+        val shape = Path()
+        val tx = 64f
+        val ty = 64f
+        fun pt(x: Float, y: Float) = floatArrayOf(tx + x * k, ty + y * k)
+        val pts = listOf(
+            pt(0f, 0f), pt(0f, 60f), pt(15f, 46f), pt(26f, 74f), pt(40f, 68f), pt(29f, 41f), pt(48f, 41f)
+        )
+        shape.moveTo(pts[0][0], pts[0][1])
+        for (i in 1 until pts.size) shape.lineTo(pts[i][0], pts[i][1])
+        shape.close()
+        // soft dark outline
         p.style = Paint.Style.STROKE
-        p.strokeWidth = 11f
-        p.color = 0x99000000.toInt()
-        c.drawCircle(64f, 64f, 40f, p)
-        p.strokeWidth = 6f
-        p.color = 0xFFFFFFFF.toInt()
-        c.drawCircle(64f, 64f, 40f, p)
+        p.strokeJoin = Paint.Join.ROUND
+        p.strokeWidth = 12f
+        p.color = 0xCC000000.toInt()
+        c.drawPath(shape, p)
         p.style = Paint.Style.FILL
-        p.color = 0x55FFFFFF
-        c.drawCircle(64f, 64f, 22f, p)
-        p.color = 0xFFFFFFFF.toInt()
-        c.drawCircle(64f, 64f, 9f, p)
+        p.color = if (pressed) 0xFFFFD54A.toInt() else 0xFFFFFFFF.toInt()
+        c.drawPath(shape, p)
         return bmp
     }
 
@@ -471,43 +589,50 @@ class VrRenderer(
     // ------------------------------------------------------------------ uploads during draw
 
     private fun uploadPending() {
-        // scene
-        val sb = pendingSceneBitmap
-        if (sb != null) {
-            pendingSceneBitmap = null
-            val id = pendingSceneId ?: ""
+        // scene (built-in panorama or a flat custom picture)
+        val sd = pendingScene
+        if (sd != null) {
+            pendingScene = null
             try {
                 GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, sceneTex)
-                GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, sb, 0)
-                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR_MIPMAP_LINEAR)
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
                 GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
-                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_REPEAT)
+                GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, sd.bitmap, 0)
+                if (!sd.flat) {
+                    GLES30.glGenerateMipmap(GLES30.GL_TEXTURE_2D)
+                    GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR_MIPMAP_LINEAR)
+                }
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, if (sd.flat) GLES30.GL_CLAMP_TO_EDGE else GLES30.GL_REPEAT)
                 GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
-                GLES30.glGenerateMipmap(GLES30.GL_TEXTURE_2D)
                 GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
-                sceneLoadedId = id
-                if (sceneRequested == id) sceneRequested = ""
+                sceneIsFlat = sd.flat
+                sceneAspect = sd.aspect
+                sceneLoadedId = sd.id
+                if (sceneRequestedId == sd.id) sceneRequestedId = ""
+                if (sd.flat) backdropVboDirty = true
             } catch (e: Exception) {
                 Log.w(TAG, "scene upload failed", e)
             } finally {
-                sb.recycle()
+                sd.bitmap.recycle()
             }
         }
 
-        if (contentDirty && pendingContent != null) {
-            val bmp = pendingContent!!
-            pendingContent = null
-            contentDirty = false
-            try {
-                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, contentTex)
-                GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bmp, 0)
-                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
-                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
-                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
-                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
-                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
-            } catch (e: Exception) {
-                Log.w(TAG, "content upload failed", e)
+        for (slot in 0 until MAX_WINDOWS) {
+            if (contentDirty[slot] && pendingContent[slot] != null) {
+                val bmp = pendingContent[slot]!!
+                pendingContent[slot] = null
+                contentDirty[slot] = false
+                try {
+                    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, uiTex[slot])
+                    GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bmp, 0)
+                    GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+                    GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+                    GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+                    GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+                    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+                } catch (e: Exception) {
+                    Log.w(TAG, "content upload failed (slot $slot)", e)
+                }
             }
         }
 
@@ -528,7 +653,11 @@ class VrRenderer(
             }
         }
 
-        if (contentKind == CONTENT_BROWSER) {
+        var wantBrowser = false
+        for (slot in 0 until count()) {
+            if (contentKind[slot] == CONTENT_BROWSER) wantBrowser = true
+        }
+        if (wantBrowser) {
             val img = delegate?.acquireBrowserFrame()
             if (img != null) {
                 try {
@@ -545,15 +674,47 @@ class VrRenderer(
             }
         }
 
-        if (screenVboDirty) {
-            screenVboDirty = false
-            GlUtil.uploadFloatBuffer(screenVbo, mesh.vertices)
+        for (slot in 0 until count()) {
+            val m = updateMesh(slot)
+            if (screenVboDirty[slot]) {
+                screenVboDirty[slot] = false
+                GlUtil.uploadFloatBuffer(screenVbo[slot], m.vertices)
+            }
+        }
+
+        if (backdropVboDirty) {
+            backdropVboDirty = false
+            GlUtil.uploadFloatBuffer(backdropVbo, buildBackdropVerts())
         }
 
         if (Math.abs(cursorDwell - lastDwellDrawn) > 0.02f) {
             lastDwellDrawn = cursorDwell
             uploadSimpleBitmap(dwellTex, makeDwellBitmap(cursorDwell))
         }
+    }
+
+    /** Flat background picture: fits inside a 16 m x 9 m rectangle at z = -7.5 m. */
+    private fun buildBackdropVerts(): FloatArray {
+        val maxW = 16f
+        val maxH = 9f
+        val aspect = sceneAspect.coerceIn(0.2f, 5f)
+        val w: Float
+        val h: Float
+        if (aspect >= maxW / maxH) {
+            w = maxW
+            h = maxW / aspect
+        } else {
+            h = maxH
+            w = maxH * aspect
+        }
+        val hw = w / 2f
+        val hh = h / 2f
+        return floatArrayOf(
+            -hw, hh, 0f, 0f, 0f,
+            -hw, -hh, 0f, 0f, 1f,
+            hw, hh, 0f, 1f, 0f,
+            hw, -hh, 0f, 1f, 1f
+        )
     }
 
     private fun uploadImage(img: Image) {
@@ -596,6 +757,7 @@ class VrRenderer(
         val ipd = prefs.ipdMm / 1000f
 
         val sceneDim = (1f - 0.88f * prefs.sceneDim).coerceIn(0.08f, 1f)
+        val n = count()
 
         GLES30.glDisable(GLES30.GL_DEPTH_TEST)
         GLES30.glDisable(GLES30.GL_CULL_FACE)
@@ -605,7 +767,7 @@ class VrRenderer(
         for (eye in 0..1) {
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo[eye])
             GLES30.glViewport(0, 0, eyeW, eyeH)
-            GLES30.glClearColor(0f, 0f, 0f, 1f)
+            if (sceneIsFlat) GLES30.glClearColor(0.015f, 0.018f, 0.028f, 1f) else GLES30.glClearColor(0f, 0f, 0f, 1f)
             GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
 
             Matrix.perspectiveM(proj, 0, fovY, aspect, 0.05f, 150f)
@@ -614,59 +776,59 @@ class VrRenderer(
             Matrix.translateM(eyeView, 0, view, 0, dx, 0f, 0f)
             Matrix.multiplyMM(mvp, 0, proj, 0, eyeView, 0)
 
-            // 1) 360 scene
-            drawSphere(pSphere, mvp, sceneTex, 1f, 1f, 0f, 0f, sceneDim, 0f)
+            // 1) background: 360° sphere or a flat picture behind the windows
+            if (sceneIsFlat) {
+                drawBackdrop()
+            } else {
+                drawSphere(pSphere, mvp, sceneTex, 1f, 1f, 0f, 0f, sceneDim, 0f)
+            }
 
-            // 2) main content
-            when (contentKind) {
-                CONTENT_VIDEO_180 -> if (pSphereOes != 0) drawSphere(
-                    pSphereOes, mvp, videoTex, 2f, 1f, -0.5f, 0f, 1f, 0f
-                )
-                CONTENT_VIDEO_360 -> if (pSphereOes != 0) drawSphere(
-                    pSphereOes, mvp, videoTex, 1f, 1f, 0f, 0f, 1f, 0f
-                )
-                else -> {
-                    Matrix.setIdentityM(tmp, 0)
-                    Matrix.translateM(tmp, 0, 0f, 0f, -mesh.distance)
-                    val mm = FloatArray(16)
-                    Matrix.multiplyMM(mm, 0, eyeView, 0, tmp, 0)
-                    Matrix.multiplyMM(mvp, 0, proj, 0, mm, 0)
-                    when (contentKind) {
-                        CONTENT_VIDEO, CONTENT_VIDEO_SBS -> {
-                            if (pScreenOes != 0) {
-                                val off = if (videoSbs && eye == 1) 0.5f else 0f
-                                val sx = if (videoSbs) 0.5f else 1f
-                                drawScreen(pScreenOes, mvp, videoTex, sx, 1f, off, 0f, 1f, videoFlip)
+            // 2) floating windows
+            var sphereVideoDone = false
+            for (slot in 0 until n) {
+                val l = layouts.getOrElse(slot) { WindowLayout() }
+                updateMesh(slot)
+                Matrix.setIdentityM(model, 0)
+                Matrix.translateM(model, 0, 0f, l.yOffsetM, -l.distanceM.coerceIn(0.6f, 12f))
+                Matrix.rotateM(model, 0, -l.yawDeg, 0f, 1f, 0f)
+                Matrix.multiplyMM(eyeModel, 0, eyeView, 0, model, 0)
+                Matrix.multiplyMM(winMvp, 0, proj, 0, eyeModel, 0)
+
+                when (contentKind[slot]) {
+                    CONTENT_VIDEO_180, CONTENT_VIDEO_360 -> {
+                        if (!sphereVideoDone && pSphereOes != 0) {
+                            sphereVideoDone = true
+                            if (contentKind[slot] == CONTENT_VIDEO_180) {
+                                drawSphere(pSphereOes, mvp, videoTex, 2f, 1f, -0.5f, 0f, 1f, 0f)
+                            } else {
+                                drawSphere(pSphereOes, mvp, videoTex, 1f, 1f, 0f, 0f, 1f, 0f)
                             }
                         }
-                        CONTENT_BROWSER -> drawScreen(pScreen, mvp, browserTex, 1f, 1f, 0f, 0f, 1f, false)
-                        else -> drawScreen(pScreen, mvp, contentTex, 1f, 1f, 0f, 0f, 1f, false)
                     }
-                    if (overlayVisible) {
-                        GLES30.glEnable(GLES30.GL_BLEND)
-                        GLES30.glBlendFunc(GLES30.GL_ONE, GLES30.GL_ONE_MINUS_SRC_ALPHA)
-                        drawScreen(pScreen, mvp, overlayTex, 1f, 1f, 0f, 0f, 1f, false)
-                        GLES30.glDisable(GLES30.GL_BLEND)
+                    CONTENT_VIDEO, CONTENT_VIDEO_SBS -> {
+                        if (pScreenOes != 0) {
+                            val off = if (videoSbs[slot] && eye == 1) 0.5f else 0f
+                            val sx = if (videoSbs[slot]) 0.5f else 1f
+                            drawScreen(slot, pScreenOes, winMvp, videoTex, sx, 1f, off, 0f, videoFlip[slot])
+                        } else {
+                            drawScreen(slot, pScreen, winMvp, uiTex[slot], 1f, 1f, 0f, 0f, false)
+                        }
                     }
+                    CONTENT_BROWSER -> drawScreen(slot, pScreen, winMvp, browserTex, 1f, 1f, 0f, 0f, false)
+                    else -> drawScreen(slot, pScreen, winMvp, uiTex[slot], 1f, 1f, 0f, 0f, false)
+                }
+
+                if (overlayVisible && slot == overlaySlot) {
+                    GLES30.glEnable(GLES30.GL_BLEND)
+                    GLES30.glBlendFunc(GLES30.GL_ONE, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+                    drawScreen(slot, pScreen, winMvp, overlayTex, 1f, 1f, 0f, 0f, false)
+                    GLES30.glDisable(GLES30.GL_BLEND)
                 }
             }
 
-            // 3) overlay on top of the sphere video (player OSD in 180/360 modes)
-            if ((contentKind == CONTENT_VIDEO_180 || contentKind == CONTENT_VIDEO_360) && overlayVisible) {
-                Matrix.setIdentityM(tmp, 0)
-                Matrix.translateM(tmp, 0, 0f, 0f, -mesh.distance)
-                val mm = FloatArray(16)
-                Matrix.multiplyMM(mm, 0, eyeView, 0, tmp, 0)
-                Matrix.multiplyMM(mvp, 0, proj, 0, mm, 0)
-                GLES30.glEnable(GLES30.GL_BLEND)
-                GLES30.glBlendFunc(GLES30.GL_ONE, GLES30.GL_ONE_MINUS_SRC_ALPHA)
-                drawScreen(pScreen, mvp, overlayTex, 1f, 1f, 0f, 0f, 1f, false)
-                GLES30.glDisable(GLES30.GL_BLEND)
-            }
-
-            // 4) cursor
+            // 3) pointer
             if (cursorVisible) {
-                drawCursor(proj, eyeView)
+                drawCursor()
             }
         }
 
@@ -698,6 +860,22 @@ class VrRenderer(
         GLES30.glUseProgram(0)
     }
 
+    private fun drawBackdrop() {
+        Matrix.setIdentityM(model, 0)
+        Matrix.translateM(model, 0, 0f, 0f, -7.5f)
+        Matrix.multiplyMM(eyeModel, 0, eyeView, 0, model, 0)
+        Matrix.multiplyMM(winMvp, 0, proj, 0, eyeModel, 0)
+        GLES30.glUseProgram(pScreen)
+        GLES30.glUniformMatrix4fv(loc(pScreen, "uMVP"), 1, false, winMvp, 0)
+        bindTex(pScreen, sceneTex, false)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, backdropVbo)
+        GLES30.glEnableVertexAttribArray(0)
+        GLES30.glEnableVertexAttribArray(1)
+        GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, 20, 0)
+        GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, 20, 12)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+    }
+
     private fun drawSphere(
         prog: Int, mvpIn: FloatArray, tex: Int, sx: Float, sy: Float, ox: Float, oy: Float, dim: Float, flip: Float
     ) {
@@ -710,7 +888,6 @@ class VrRenderer(
         } else {
             GLES30.glUniformMatrix4fv(loc(prog, "uTexMatrix"), 1, false, videoMatrix, 0)
             GLES30.glUniform1f(loc(prog, "uFlip"), flip)
-            // dim unused in OES shader
         }
         bindTex(prog, tex, prog == pSphereOes)
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, sphereVbo)
@@ -723,7 +900,7 @@ class VrRenderer(
     }
 
     private fun drawScreen(
-        prog: Int, mvpIn: FloatArray, tex: Int, sx: Float, sy: Float, ox: Float, oy: Float, unused: Float, flip: Boolean
+        slot: Int, prog: Int, mvpIn: FloatArray, tex: Int, sx: Float, sy: Float, ox: Float, oy: Float, flip: Boolean
     ) {
         GLES30.glUseProgram(prog)
         GLES30.glUniformMatrix4fv(loc(prog, "uMVP"), 1, false, mvpIn, 0)
@@ -735,12 +912,12 @@ class VrRenderer(
             GLES30.glUniform1f(loc(prog, "uFlip"), if (flip) 1f else 0f)
         }
         bindTex(prog, tex, isOes)
-        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, screenVbo)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, screenVbo[slot])
         GLES30.glEnableVertexAttribArray(0)
         GLES30.glEnableVertexAttribArray(1)
         GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, 20, 0)
         GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, 20, 12)
-        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, (mesh.cols + 1) * 2)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, (meshes[slot].cols + 1) * 2)
     }
 
     private fun bindTex(prog: Int, tex: Int, oes: Boolean) {
@@ -753,17 +930,17 @@ class VrRenderer(
         GLES30.glUniform1i(loc(prog, "uTex"), 0)
     }
 
-    private fun drawCursor(projIn: FloatArray, eyeViewIn: FloatArray) {
-        val wp = mesh.worldPoint(cursorU, cursorV)
-        val dist = (wp[2] + mesh.distance).coerceAtLeast(0.2f)
-        val half = (0.0115f * dist + 0.006f).coerceIn(0.015f, 0.09f)
+    /** Mouse-pointer cursor (billboard) at the world point given by the session. */
+    private fun drawCursor() {
+        val dist = sqrt(cursorWx * cursorWx + cursorWy * cursorWy + cursorWz * cursorWz).coerceAtLeast(0.3f)
+        val half = (0.0095f * dist + 0.006f).coerceIn(0.016f, 0.085f)
         val r = head.rightWorld()
         val u = head.upWorld()
-        // small offset toward the viewer so the cursor never z-fights with the screen
         val f = head.forwardWorld()
-        val cx = wp[0] - f[0] * 0.05f
-        val cy = wp[1] - f[1] * 0.05f
-        val cz = wp[2] - f[2] * 0.05f + 0.03f
+        // small offset toward the viewer so the cursor never z-fights with the screen
+        val cx = cursorWx - f[0] * 0.05f
+        val cy = cursorWy - f[1] * 0.05f
+        val cz = cursorWz - f[2] * 0.05f
 
         fun setQuad(scale: Float) {
             val h = half * scale
@@ -783,20 +960,20 @@ class VrRenderer(
 
         setQuad(1f)
         GlUtil.uploadFloatBuffer(cursorVbo, cursorVerts)
-        drawCursorWith(eyeViewIn, cursorTex)
+        val tex = if (cursorPressed) cursorDownTex else cursorTex
+        drawCursorWith(tex)
 
         if (cursorDwell > 0.01f) {
-            setQuad(1.45f)
+            setQuad(1.55f)
             GlUtil.uploadFloatBuffer(cursorVbo, cursorVerts)
-            drawCursorWith(eyeViewIn, dwellTex)
+            drawCursorWith(dwellTex)
         }
         GLES30.glDisable(GLES30.GL_BLEND)
     }
 
-    private fun drawCursorWith(eyeViewIn: FloatArray, tex: Int) {
-        val m = FloatArray(16)
-        Matrix.multiplyMM(m, 0, proj, 0, eyeViewIn, 0)
-        GLES30.glUniformMatrix4fv(loc(pCursor, "uMVP"), 1, false, m, 0)
+    private fun drawCursorWith(tex: Int) {
+        Matrix.multiplyMM(winMvp, 0, proj, 0, eyeView, 0)
+        GLES30.glUniformMatrix4fv(loc(pCursor, "uMVP"), 1, false, winMvp, 0)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tex)
         GLES30.glEnableVertexAttribArray(0)

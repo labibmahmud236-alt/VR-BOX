@@ -3,17 +3,40 @@ package com.vrbox.player.vr
 import android.opengl.GLES30
 import android.util.Log
 
-data class ScreenHit(val u: Float, val v: Float, val distance: Float, val point: FloatArray)
+data class ScreenHit(
+    val u: Float,
+    val v: Float,
+    val distance: Float,
+    val point: FloatArray,
+    /** Which floating window was hit (0 = main window). */
+    val slot: Int = 0
+)
+
+/**
+ * Placement of one floating window in the VR space. The window turns around the viewer by
+ * [yawDeg] (positive = to the right) and sits [yOffsetM] above the horizon at [distanceM].
+ */
+data class WindowLayout(
+    val yawDeg: Float = 0f,
+    val yOffsetM: Float = 0f,
+    val sizeM: Float = 1.8f,
+    val distanceM: Float = 2.6f
+)
 
 /** Everything the session needs from the GL renderer. Keeps the GL code replaceable. */
 interface GlPort {
+    /** Nearest window hit by the ray. [ScreenHit.slot] tells which window it is. */
     fun raycast(ox: Float, oy: Float, oz: Float, dx: Float, dy: Float, dz: Float): ScreenHit?
-    fun uploadContentBitmap(bmp: android.graphics.Bitmap)
+    fun uploadContentBitmap(slot: Int, bmp: android.graphics.Bitmap)
     fun uploadOverlayBitmap(bmp: android.graphics.Bitmap)
-    fun setScene(id: String, file: String)
-    fun setContentKind(kind: Int, sbs: Boolean, flip: Boolean)
+    fun setOverlaySlot(slot: Int)
+    /** [file] is an asset path for a built-in 360° scene, [uri] a picture picked from the phone. */
+    fun setScene(id: String, file: String?, uri: String?)
+    fun setContentKind(slot: Int, kind: Int, sbs: Boolean, flip: Boolean)
+    fun setWindowLayouts(layouts: List<WindowLayout>)
     fun setOverlayVisible(visible: Boolean)
-    fun setCursor(visible: Boolean, u: Float, v: Float, dwell: Float)
+    /** Cursor drawn at a world point (pointer tip). */
+    fun setCursor(visible: Boolean, wx: Float, wy: Float, wz: Float, dwell: Float, pressed: Boolean)
     fun setVideoMatrix(m: FloatArray)
 }
 

@@ -14,10 +14,13 @@ import android.util.Log
 import android.util.LruCache
 import androidx.core.content.ContextCompat
 import com.vrbox.player.MainActivity
+import com.vrbox.player.MouseInput
 import com.vrbox.player.VrActivity
 import com.vrbox.player.browser.GeckoBrowser
 import com.vrbox.player.core.AppPrefs
 import com.vrbox.player.core.Bookmark
+import com.vrbox.player.core.CUSTOM_BACKGROUND_ID
+import com.vrbox.player.core.MAX_WINDOWS
 import com.vrbox.player.core.SceneInfo
 import com.vrbox.player.core.SceneRepository
 import com.vrbox.player.core.SoundFx
@@ -56,12 +59,13 @@ class VrSession(
     private val activity: VrActivity,
     override val prefs: AppPrefs,
     private val renderer: VrRenderer,
-    val headTracker: HeadTracker
+    val headTracker: HeadTracker,
+    private val mouse: MouseInput
 ) : PageHost, GeckoBrowser.Listener, VrRenderer.Delegate {
 
     enum class Mode { HOME, FILES, PLAYER, BROWSER, SCENES, SETTINGS }
 
-    private enum class OverlayKind { NONE, KEYBOARD, CONFIRM, TABS, EXTENSIONS, BOOKMARKS, HISTORY, INFO }
+    private enum class OverlayKind { NONE, KEYBOARD, CONFIRM, TABS, EXTENSIONS, BOOKMARKS, HISTORY, INFO, SCREENS }
 
     private enum class KbTarget { SEARCH, URL, PAGE_TEXT, EXT_URL }
 
@@ -79,7 +83,6 @@ class VrSession(
     private val voice = VoiceInput(activity, { onVoiceResult(it) }, { toast(it) })
 
     private val scenes: List<SceneInfo> = SceneRepository.load(activity)
-    private val pageCanvas = UiCanvas(1280, 720)
     private val overlayCanvas = UiCanvas(1280, 720)
 
     private val homePage = HomePage(this)
@@ -97,22 +100,69 @@ class VrSession(
     @Volatile private var videos: List<VideoItem> = emptyList()
     @Volatile private var folders: List<FolderSummary> = emptyList()
 
-    // ------------------------------------------------------------------ state
-    var mode: Mode = Mode.HOME
-        private set
-    private var lastMode: Mode = Mode.FILES
+    // ------------------------------------------------------------------ windows
 
+    /** One floating window: its own page mode and its own UI bitmap. */
+    private inner class Win(val slot: Int) {
+        var mode: Mode = Mode.HOME
+        var lastMode: Mode = Mode.FILES
+        var drawnMode: Mode? = null
+        val canvas = UiCanvas(1280, 720)
+        var upload = true
+    }
+
+    private val wins = Array(MAX_WINDOWS) { Win(it) }
+    private var activeSlot = 0
+    private val activeWin: Win get() = wins[activeSlot.coerceIn(0, MAX_WINDOWS - 1)]
+    private var overlaySlot = 0
+    private var windowCount = prefs.windowCount.coerceIn(1, MAX_WINDOWS)
+
+    private var mode: Mode
+        get() = activeWin.mode
+        private set(v) {
+            activeWin.mode = v
+        }
+    private var lastMode: Mode
+        get() = activeWin.lastMode
+        set(v) {
+            activeWin.lastMode = v
+        }
+    private val pageCanvas: UiCanvas get() = activeWin.canvas
+
+    // window placement / layout
+    private var layouts: MutableList<WindowLayout> = prefs.windowLayouts().toMutableList()
+    private var layoutsDirty = false
+    private var lastSizePref = prefs.screenSizeM
+    private var lastDistPref = prefs.screenDistanceM
+    private var arrangeMode = false
+    private var arrangeStartYaw = 0f
+    private var arrangeStartY = 0f
+    private var arrangeStartSize = 1.8f
+    private var arrangeStartDist = 2.6f
+
+    // mouse
+    private var lastSeenMouseTs = 0L
+    private var lastMouseUse = 0L
+    private var lastHandUse = 0L
+    private var mouseDownPrev = false
+
+    // ------------------------------------------------------------------ state
     private var overlay: OverlayKind = OverlayKind.NONE
     private var lastHandSeen = 0L
     private var handDetectedNow = false
     private var usingGaze = false
+    private var usingMouse = false
     private var gazeDwellFrac = 0f
     private var dwellId: String? = null
     private var dwellStart = 0L
     private var gazeCooldownUntil = 0L
 
     @Volatile private var overlayDirty = true
-    private var pageUpload = true
+    private var pageUpload: Boolean
+        get() = activeWin.upload
+        set(v) {
+            activeWin.upload = v
+        }
     private var overlayUpload = true
     private var firstOverlayDraw = true
 
@@ -147,9 +197,11 @@ class VrSession(
 
     // press / drag state
     private var pressTarget: Target? = null
+    private var pressSlot = 0
     private var pressUiX = 0f
     private var pressUiY = 0f
     private var pressU = 0f
+    private var pressV = 0f
     private var lastUiX = 0f
     private var lastUiY = 0f
     private var dragging = false
@@ -171,9 +223,7 @@ class VrSession(
         headTracker.start(rotation)
         applyHandSettings()
         handTracker.start(activity, null, rotation)
-        val sceneId = prefs.sceneId
-        val sc = scenes.firstOrNull { it.id == sceneId } ?: scenes.firstOrNull()
-        if (sc != null) renderer.setScene(sc.id, sc.file)
+        applyBackground()
         refreshVideos()
         browser.listener = this
         videoPlayer.onChanged = { overlayDirty = true }
@@ -246,15 +296,31 @@ class VrSession(
 
     override fun onGlReady() {
         // Fresh EGL context: everything must be uploaded again.
-        pageUpload = true
+        for (i in 0 until MAX_WINDOWS) {
+            wins[i].upload = true
+            wins[i].drawnMode = null
+        }
         overlayUpload = true
         homePage.dirty = true
         filesPage.dirty = true
         scenesPage.dirty = true
         settingsPage.dirty = true
         overlayDirty = true
-        val sc = scenes.firstOrNull { it.id == prefs.sceneId } ?: scenes.firstOrNull()
-        if (sc != null) renderer.setScene(sc.id, sc.file)
+        applyBackground()
+    }
+
+    /** Sends the selected background to the renderer: a built-in 360° scene or the user's picture. */
+    private fun applyBackground() {
+        val id = prefs.sceneId
+        if (id == CUSTOM_BACKGROUND_ID) {
+            val uri = prefs.customBgUri
+            if (!uri.isNullOrBlank()) {
+                renderer.setScene(CUSTOM_BACKGROUND_ID, null, uri)
+                return
+            }
+        }
+        val sc = scenes.firstOrNull { it.id == id } ?: scenes.firstOrNull()
+        if (sc != null) renderer.setScene(sc.id, sc.file, null)
     }
 
     // ------------------------------------------------------------------ main loop
@@ -265,14 +331,29 @@ class VrSession(
         handDetectedNow = g.handActive
         if (g.handActive) lastHandSeen = now
 
+        // 1b. mouse state: last input device wins (hand or Bluetooth mouse)
+        if (mouse.lastEventMs > lastSeenMouseTs) {
+            lastSeenMouseTs = mouse.lastEventMs
+            lastMouseUse = now
+        }
+        val mouseScroll = mouse.consumeScroll()
+        if (mouseScroll != 0f) lastMouseUse = now
+        val handInput = g.cursorValid && (g.pinchStarted || g.pinchDown || g.pinchEnded ||
+            abs(g.cursorDx) + abs(g.cursorDy) > 0.0012f || g.scrollDy != 0f)
+        if (handInput) lastHandUse = now
+        val useMouse = (mouse.down || now - lastMouseUse < 6000L) && lastMouseUse >= lastHandUse
+        usingMouse = useMouse
+
         // 2. thermal protection (every 2 s)
         if (now - lastThermalCheck > 2000L) {
             lastThermalCheck = now
             checkThermal()
         }
 
-        // 3. dynamic textures that need the GL context
-        if (mode == Mode.PLAYER) {
+        // 3. dynamic textures that need the GL context (video may run in any window)
+        var anyPlayer = false
+        for (i in 0 until windowCount) if (wins[i].mode == Mode.PLAYER) anyPlayer = true
+        if (anyPlayer) {
             videoPlayer.updateFrame()
             videoPlayer.textureMatrix(videoMatrixTmp)
             renderer.setVideoMatrix(videoMatrixTmp)
@@ -284,53 +365,88 @@ class VrSession(
             }
         }
 
-        // 4. palm / fist / swipe
-        if (g.palmToggle) handlePalm(now)
-        if (g.fistToggle) handleRecenterGesture()
-        if (g.swipe == Swipe.LEFT) handleSwipeBack()
-        if (g.swipe == Swipe.RIGHT) handleSwipeForward()
+        // 4. palm / fist / swipe (hand only) + mouse right button = back
+        if (!useMouse) {
+            if (g.palmToggle) handlePalm(now)
+            if (g.fistToggle) handleRecenterGesture()
+            if (g.swipe == Swipe.LEFT) handleSwipeBack()
+            if (g.swipe == Swipe.RIGHT) handleSwipeForward()
+        }
+        if (mouse.consumeRightClick()) handleSwipeBack()
 
         // 5. cursor ray
         usingGaze = false
         var dir: FloatArray? = null
-        if (g.cursorValid) {
+        if (useMouse) {
+            dir = mouseRay(mouse.x, mouse.y)
+        } else if (g.cursorValid) {
             dir = handRay(g.cursorX, g.cursorY)
         } else if (prefs.gazeFallback && now - lastHandSeen > 2500) {
             usingGaze = true
             dir = headTracker.forwardWorld()
         }
-        val hit = if (dir != null) renderer.raycast(0f, 0f, 0f, dir[0], dir[1], dir[2]) else null
+        val rawHit = if (dir != null) renderer.raycast(0f, 0f, 0f, dir[0], dir[1], dir[2]) else null
+        val hit = if (rawHit != null && rawHit.slot < windowCount) rawHit else null
         val uiX = (hit?.u ?: 0f) * 1280f
         val uiY = (hit?.v ?: 0f) * 720f
 
-        // 6. pointing + pinch logic
+        // synthetic click edges: mouse left button or hand pinch
+        val mouseDownNow = useMouse && mouse.down
+        val startEdge = if (useMouse) (mouseDownNow && !mouseDownPrev) else g.pinchStarted
+        val downNow = if (useMouse) mouseDownNow else g.pinchDown
+        val endEdge = if (useMouse) (!mouseDownNow && mouseDownPrev) else g.pinchEnded
+        mouseDownPrev = mouseDownNow
+
+        // the focused window follows the pointer while nothing is pressed
+        if (pressTarget == null && hit != null) {
+            if (overlay == OverlayKind.NONE) {
+                activeSlot = hit.slot.coerceIn(0, windowCount - 1)
+            } else if (hit.slot == overlaySlot) {
+                activeSlot = overlaySlot
+            }
+        }
+        if (overlay == OverlayKind.NONE) overlaySlot = activeSlot.coerceIn(0, windowCount - 1)
+
+        // 6. pointing + click logic
         if (!usingGaze) {
-            if (g.pinchStarted && hit != null) {
-                val t = resolveTarget(hit, uiX, uiY, now)
-                pressTarget = t
-                pressUiX = uiX; pressUiY = uiY; pressU = hit.u
-                lastUiX = uiX; lastUiY = uiY
-                dragging = false
-                dragStartPending = false
-                if (t != null && (t.kind == Target.Kind.OVERLAY || t.kind == Target.Kind.PAGE) && isSliderId(t.id)) {
-                    dragging = true
-                    dragStartPending = true
+            if (startEdge && hit != null) {
+                if (overlay == OverlayKind.NONE || hit.slot == overlaySlot) {
+                    activeSlot = hit.slot.coerceIn(0, windowCount - 1)
+                    val t = resolveTarget(hit, uiX, uiY, now)
+                    pressTarget = t
+                    pressSlot = activeSlot
+                    pressUiX = uiX; pressUiY = uiY; pressU = hit.u; pressV = hit.v
+                    lastUiX = uiX; lastUiY = uiY
+                    dragging = false
+                    dragStartPending = false
+                    if (t != null && (t.kind == Target.Kind.OVERLAY || t.kind == Target.Kind.PAGE) && isSliderId(t.id)) {
+                        dragging = true
+                        dragStartPending = true
+                    }
+                    if (t != null && t.kind == Target.Kind.OVERLAY && (t.id == "ov.win.move" || t.id == "ov.win.resize")) {
+                        val l = layouts.getOrElse(activeSlot) { WindowLayout() }
+                        arrangeStartYaw = l.yawDeg
+                        arrangeStartY = l.yOffsetM
+                        arrangeStartSize = l.sizeM
+                        arrangeStartDist = l.distanceM
+                    }
+                    if (t != null && t.kind == Target.Kind.BROWSER) {
+                        browser.touchDown(uiX, uiY)
+                        browserTouchActive = true
+                    }
+                    if (t != null && t.kind == Target.Kind.PLAYER_CONTENT) {
+                        seekStartPos = videoPlayer.positionMs
+                        seekStartU = hit.u
+                    }
                 }
-                if (t != null && t.kind == Target.Kind.BROWSER) {
-                    browser.touchDown(uiX, uiY)
-                    browserTouchActive = true
-                }
-                if (t != null && t.kind == Target.Kind.PLAYER_CONTENT) {
-                    seekStartPos = videoPlayer.positionMs
-                    seekStartU = hit.u
-                }
-            } else if (g.pinchDown && pressTarget != null && hit != null) {
+            } else if (downNow && pressTarget != null && hit != null && hit.slot == pressSlot) {
+                activeSlot = pressSlot
                 if (!dragging && (abs(uiX - pressUiX) > 12f || abs(uiY - pressUiY) > 12f)) dragging = true
                 if (dragging) {
                     dispatchDrag(pressTarget!!, uiX, uiY, lastUiX, lastUiY, hit, now)
                     lastUiX = uiX; lastUiY = uiY
                 }
-            } else if (g.pinchEnded) {
+            } else if (endEdge) {
                 val t = pressTarget
                 if (browserTouchActive) {
                     browser.touchUp(uiX, uiY)
@@ -339,15 +455,17 @@ class VrSession(
                 if (t != null && !dragging) {
                     onClickTarget(t, pressUiX, pressUiY, now)
                 }
+                persistLayoutsIfNeeded()
                 pressTarget = null
                 dragging = false
                 dragStartPending = false
-            } else if (!g.pinchDown && pressTarget != null) {
-                // hand lost mid-press
+            } else if (!downNow && pressTarget != null) {
+                // pointer lost mid-press
                 if (browserTouchActive) {
                     browser.cancelTouch()
                     browserTouchActive = false
                 }
+                persistLayoutsIfNeeded()
                 pressTarget = null
                 dragging = false
                 dragStartPending = false
@@ -355,14 +473,17 @@ class VrSession(
             gazeDwellFrac = 0f
             dwellId = null
         } else {
-            // gaze cursor: dwell 2 s on a control
+            // gaze cursor: dwell 2 s on a control (needs a hand or mouse to click)
             var id: String? = null
             var target: Target? = null
+            var targetSlot = activeSlot
             if (hit != null) {
+                activeSlot = hit.slot.coerceIn(0, windowCount - 1)
                 val t = resolveTarget(hit, uiX, uiY, now)
                 if (t != null && (t.kind == Target.Kind.OVERLAY || t.kind == Target.Kind.PAGE)) {
                     id = t.id
                     target = t
+                    targetSlot = activeSlot
                 }
             }
             if (id != null && now >= gazeCooldownUntil) {
@@ -373,6 +494,7 @@ class VrSession(
                 val frac = ((now - dwellStart) / 2000f).coerceIn(0f, 1f)
                 gazeDwellFrac = frac
                 if (frac >= 1f && target != null) {
+                    activeSlot = targetSlot
                     onClickTarget(target, uiX, uiY, now)
                     gazeCooldownUntil = now + 900
                     dwellId = null
@@ -385,15 +507,61 @@ class VrSession(
             }
         }
 
-        // 7. renderer state
-        renderer.setCursor(hit != null, hit?.u ?: 0.5f, hit?.v ?: 0.5f, gazeDwellFrac)
+        // 6b. scrolling: air two-finger scroll (hand) or mouse wheel
+        // positive = scroll up (mouse wheel up); fingers moving up scroll down
+        val scroll = if (useMouse) mouseScroll * 0.45f else -g.scrollDy
+        if (scroll != 0f && pressTarget == null && !usingGaze) {
+            val slot = hit?.slot?.coerceIn(0, windowCount - 1) ?: activeSlot.coerceIn(0, windowCount - 1)
+            val w = wins[slot]
+            when (w.mode) {
+                Mode.FILES -> {
+                    filesPage.drag(scroll * 650f)
+                    overlayDirty = true
+                }
+                Mode.BROWSER -> browser.scrollBy(0f, -scroll * 1400f)
+                Mode.PLAYER -> {
+                    if (scroll > 0f) videoPlayer.setVolume(videoPlayer.volume() + 0.05f)
+                    else videoPlayer.setVolume(videoPlayer.volume() - 0.05f)
+                }
+                else -> {}
+            }
+        }
 
-        // 8. content texture / content kind
+        // 7. renderer state: pointer sits on the hit point, or in the air along the ray
+        val cw: FloatArray = when {
+            hit != null -> hit.point
+            dir != null -> floatArrayOf(dir[0] * 1.9f, dir[1] * 1.9f, dir[2] * 1.9f)
+            else -> floatArrayOf(0f, 0f, -2f)
+        }
+        val cursorVisible = hit != null || (!usingGaze && (g.cursorValid || useMouse))
+        renderer.setCursor(cursorVisible, cw[0], cw[1], cw[2], gazeDwellFrac, downNow)
+
+        // 8. window layouts -> renderer (settings sliders keep controlling window 0)
+        syncLayoutsFromPrefs()
+        renderer.setWindowLayouts(layouts)
+
+        // 9. content textures + content kind per window
         drawContent(now)
+        val overlayOn = if (overlay == OverlayKind.NONE) activeSlot.coerceIn(0, windowCount - 1) else overlaySlot.coerceIn(0, windowCount - 1)
+        renderer.setOverlaySlot(overlayOn)
         renderer.setOverlayVisible(true)
+        for (slot in 0 until windowCount) {
+            val w = wins[slot]
+            val kind = when (w.mode) {
+                Mode.PLAYER -> when (prefs.videoMode) {
+                    1 -> VrRenderer.CONTENT_VIDEO_SBS
+                    2 -> VrRenderer.CONTENT_VIDEO_180
+                    3 -> VrRenderer.CONTENT_VIDEO_360
+                    else -> VrRenderer.CONTENT_VIDEO
+                }
+                Mode.BROWSER -> if (renderer.hasBrowserFrame()) VrRenderer.CONTENT_BROWSER else VrRenderer.CONTENT_UI
+                else -> VrRenderer.CONTENT_UI
+            }
+            renderer.setContentKind(slot, kind, prefs.videoMode == 1, prefs.videoFlip)
+        }
 
-        // 9. overlay
-        val periodic = now - lastOverlayDraw > 300L && (mode == Mode.PLAYER || mode == Mode.BROWSER || prefs.showFps || now < toastUntil || !handDetectedNow)
+        // 10. overlay
+        val periodic = now - lastOverlayDraw > 300L && (anyPlayer || activeWin.mode == Mode.BROWSER || prefs.showFps || now < toastUntil || !handDetectedNow || arrangeMode)
         if (overlayDirty || firstOverlayDraw || periodic) {
             drawOverlay(now)
             overlayDirty = false
@@ -405,20 +573,55 @@ class VrSession(
             overlayUpload = false
             renderer.uploadOverlayBitmap(overlayCanvas.bitmap)
         }
-        renderer.setContentKind(
-            when (mode) {
-                Mode.PLAYER -> when (prefs.videoMode) {
-                    1 -> VrRenderer.CONTENT_VIDEO_SBS
-                    2 -> VrRenderer.CONTENT_VIDEO_180
-                    3 -> VrRenderer.CONTENT_VIDEO_360
-                    else -> VrRenderer.CONTENT_VIDEO
-                }
-                Mode.BROWSER -> if (renderer.hasBrowserFrame()) VrRenderer.CONTENT_BROWSER else VrRenderer.CONTENT_UI
-                else -> VrRenderer.CONTENT_UI
-            },
-            prefs.videoMode == 1,
-            prefs.videoFlip
-        )
+    }
+
+    private fun persistLayoutsIfNeeded() {
+        if (layoutsDirty) {
+            layoutsDirty = false
+            prefs.setWindowLayouts(layouts)
+        }
+    }
+
+    /** Keeps the layout of window 0 in sync with the screen size / distance settings sliders. */
+    private fun syncLayoutsFromPrefs() {
+        val sw = prefs.screenSizeM
+        val sd = prefs.screenDistanceM
+        if (sw != lastSizePref || sd != lastDistPref) {
+            lastSizePref = sw
+            lastDistPref = sd
+            if (layouts.isNotEmpty()) {
+                val l = layouts[0]
+                layouts[0] = l.copy(sizeM = sw, distanceM = sd)
+                layoutsDirty = true
+            }
+        }
+    }
+
+    private fun updateLayout(slot: Int, l: WindowLayout) {
+        if (slot !in layouts.indices) return
+        layouts[slot] = l
+        layoutsDirty = true
+        if (slot == 0) {
+            prefs.screenSizeM = l.sizeM
+            prefs.screenDistanceM = l.distanceM
+            lastSizePref = prefs.screenSizeM
+            lastDistPref = prefs.screenDistanceM
+        }
+    }
+
+    private fun mouseRay(nx: Float, ny: Float): FloatArray {
+        val f = headTracker.forwardWorld()
+        val r = headTracker.rightWorld()
+        val u = headTracker.upWorld()
+        val tanH = 0.85f
+        val dx = (nx - 0.5f) * 2f * tanH
+        val dy = (0.5f - ny) * 2f * tanH * 0.75f
+        var vx = f[0] + r[0] * dx + u[0] * dy
+        var vy = f[1] + r[1] * dx + u[1] * dy
+        var vz = f[2] + r[2] * dx + u[2] * dy
+        val len = kotlin.math.sqrt(vx * vx + vy * vy + vz * vz).coerceAtLeast(1e-5f)
+        vx /= len; vy /= len; vz /= len
+        return floatArrayOf(vx, vy, vz)
     }
 
     private fun checkThermal() {
@@ -553,27 +756,34 @@ class VrSession(
     }
 
     private fun resolveTarget(hit: ScreenHit, uiX: Float, uiY: Float, now: Long): Target? {
+        val slot = hit.slot.coerceIn(0, windowCount - 1)
+        val w = wins[slot]
         if (overlay != OverlayKind.NONE) {
+            if (slot != overlaySlot) return Target(Target.Kind.NONE, "")
             val ovId = overlayCanvas.hitTest(uiX, uiY)
             return if (ovId != null) Target(Target.Kind.OVERLAY, ovId) else Target(Target.Kind.NONE, "")
         }
-        return when (mode) {
+        if (arrangeMode) {
+            val ovId = overlayCanvas.hitTest(uiX, uiY)
+            if (ovId != null && ovId.startsWith("ov.win.")) return Target(Target.Kind.OVERLAY, ovId)
+        }
+        return when (w.mode) {
             Mode.PLAYER -> {
-                val ovId = overlayCanvas.hitTest(uiX, uiY)
+                val ovId = if (slot == overlaySlot) overlayCanvas.hitTest(uiX, uiY) else null
                 if (ovId != null) Target(Target.Kind.OVERLAY, ovId)
                 else if (osdVisible || panelOpen) Target(Target.Kind.NONE, "")
                 else Target(Target.Kind.PLAYER_CONTENT, "")
             }
             Mode.BROWSER -> {
                 if (chromeVisible(now)) {
-                    val ovId = overlayCanvas.hitTest(uiX, uiY)
+                    val ovId = if (slot == overlaySlot) overlayCanvas.hitTest(uiX, uiY) else null
                     if (ovId != null) Target(Target.Kind.OVERLAY, ovId) else Target(Target.Kind.BROWSER, "")
                 } else {
-                    if (uiY < 70f) Target(Target.Kind.OVERLAY, "ov.br.reveal") else Target(Target.Kind.BROWSER, "")
+                    if (uiY < 70f && slot == overlaySlot) Target(Target.Kind.OVERLAY, "ov.br.reveal") else Target(Target.Kind.BROWSER, "")
                 }
             }
             else -> {
-                val pid = pageCanvas.hitTest(uiX, uiY)
+                val pid = w.canvas.hitTest(uiX, uiY)
                 if (pid != null) Target(Target.Kind.PAGE, pid) else Target(Target.Kind.NONE, "")
             }
         }
@@ -587,7 +797,12 @@ class VrSession(
 
     private fun dispatchDrag(t: Target, uiX: Float, uiY: Float, lastX: Float, lastY: Float, hit: ScreenHit, now: Long) {
         when (t.kind) {
-            Target.Kind.OVERLAY -> overlayDrag(t.id, uiX, uiY)
+            Target.Kind.OVERLAY -> {
+                when (t.id) {
+                    "ov.win.move", "ov.win.resize" -> dragWindowHandle(t.id, hit)
+                    else -> overlayDrag(t.id, uiX, uiY)
+                }
+            }
             Target.Kind.PAGE -> when (mode) {
                 Mode.FILES -> filesPage.drag(uiY - lastY)
                 Mode.SETTINGS -> if (t.id.startsWith("set.")) settingsPage.drag(t.id, uiX)
@@ -631,6 +846,27 @@ class VrSession(
             }
             else -> {}
         }
+    }
+
+    /** Drags the Move bar (yaw + height) or the Size corner (size + distance) of a window. */
+    private fun dragWindowHandle(id: String, hit: ScreenHit) {
+        val slot = pressSlot.coerceIn(0, MAX_WINDOWS - 1)
+        val l = layouts.getOrElse(slot) { WindowLayout() }
+        val du = hit.u - pressU
+        val dv = hit.v - pressV
+        val updated = if (id == "ov.win.move") {
+            l.copy(
+                yawDeg = (arrangeStartYaw - du * 62f).coerceIn(-85f, 85f),
+                yOffsetM = (arrangeStartY + dv * l.sizeM * 0.5625f).coerceIn(-1.6f, 1.6f)
+            )
+        } else {
+            val f = (1f + du * 2.2f).coerceIn(0.3f, 2.6f)
+            l.copy(
+                sizeM = (arrangeStartSize * f).coerceIn(0.6f, 4.0f),
+                distanceM = (arrangeStartDist * (1f + dv * 1.5f)).coerceIn(0.8f, 6f)
+            )
+        }
+        updateLayout(slot, updated)
     }
 
     private fun onPageClick(id: String) {
@@ -685,6 +921,13 @@ class VrSession(
                 closeOverlay()
                 sound.click()
             }
+            id == "ov.win.arrangeoff" -> {
+                arrangeMode = false
+                overlayDirty = true
+                sound.click()
+            }
+            id.startsWith("ov.win.") -> handleWindowClick(id)
+            id.startsWith("ov.screens.") -> handleScreensClick(id)
             id.startsWith("ov.br.") -> handleBrowserChromeClick(id, now)
             id.startsWith("ov.tab.") -> handleTabClick(id)
             id.startsWith("ov.ext.") -> handleExtensionClick(id)
@@ -696,6 +939,158 @@ class VrSession(
                 sound.click()
             }
         }
+    }
+
+    // ------------------------------------------------------------------ multi-screen panel
+
+    private fun handleScreensClick(id: String) {
+        sound.click()
+        when {
+            id == "ov.screens.1" -> setWindowCount(1)
+            id == "ov.screens.2" -> setWindowCount(2)
+            id == "ov.screens.3" -> setWindowCount(3)
+            id == "ov.screens.arrange" -> {
+                arrangeMode = !arrangeMode
+                overlay = OverlayKind.NONE
+                overlayDirty = true
+                toast(if (arrangeMode) "Arrange mode: drag the Move bar or the Size corner of a screen" else "Arrange mode off")
+            }
+            id == "ov.screens.reset" -> {
+                layouts = prefs.defaultLayouts().toMutableList()
+                prefs.setWindowLayouts(layouts)
+                lastSizePref = prefs.screenSizeM
+                lastDistPref = prefs.screenDistanceM
+                layoutsDirty = false
+                overlayDirty = true
+                toast("Screen positions reset")
+            }
+        }
+    }
+
+    private fun setWindowCount(n: Int) {
+        val c = n.coerceIn(1, MAX_WINDOWS)
+        windowCount = c
+        prefs.windowCount = c
+        val defs = prefs.defaultLayouts()
+        val main = WindowLayout(0f, 0f, prefs.screenSizeM, prefs.screenDistanceM)
+        // Presets keep the windows side by side without overlapping each other.
+        val preset = when (c) {
+            1 -> listOf(main, defs[1], defs[2])
+            2 -> listOf(
+                WindowLayout(0f, 0f, main.sizeM * 0.78f, main.distanceM),
+                WindowLayout(30f, 0f, 1.15f, 2.9f),
+                defs[2]
+            )
+            else -> listOf(
+                WindowLayout(0f, 0f, main.sizeM * 0.70f, main.distanceM),
+                WindowLayout(31f, 0f, 1.0f, 2.8f),
+                WindowLayout(-31f, 0f, 1.0f, 2.8f)
+            )
+        }
+        layouts = preset.toMutableList()
+        prefs.setWindowLayouts(layouts)
+        lastSizePref = prefs.screenSizeM
+        lastDistPref = prefs.screenDistanceM
+        layoutsDirty = false
+        for (i in 0 until MAX_WINDOWS) {
+            wins[i].upload = true
+            wins[i].drawnMode = null
+        }
+        if (activeSlot >= c) activeSlot = 0
+        overlaySlot = activeSlot
+        overlayDirty = true
+        sound.ok()
+        toast(if (c == 1) "1 screen" else "$c screens: look left and right to see them")
+    }
+
+    private fun handleWindowClick(id: String) {
+        if (id == "ov.win.close") removeWindow(pressSlot)
+    }
+
+    private fun removeWindow(slot: Int) {
+        if (slot <= 0 || slot >= windowCount) return
+        for (i in slot until windowCount - 1) {
+            wins[i].mode = wins[i + 1].mode
+            wins[i].lastMode = wins[i + 1].lastMode
+            wins[i].drawnMode = null
+            wins[i].upload = true
+        }
+        val last = windowCount - 1
+        wins[last].mode = Mode.HOME
+        wins[last].lastMode = Mode.FILES
+        wins[last].drawnMode = null
+        wins[last].upload = true
+        windowCount = last
+        prefs.windowCount = windowCount
+        activeSlot = 0
+        overlaySlot = 0
+        overlayDirty = true
+        sound.click()
+        toast("Screen closed")
+    }
+
+    private fun drawScreensPanel(ui: UiCanvas) {
+        drawScrim(ui)
+        ui.panel(220f, 66f, 840f, 590f, 30f)
+        ui.text("Multi-screen", 260f, 128f, 34f, Theme.TEXT, true)
+        ui.text("Open 1 to 3 floating screens. Turn your head to look around them.", 260f, 160f, 21f, Theme.TEXT_DIM, false, com.vrbox.player.ui.Align.LEFT, 760f)
+        val labels = arrayOf("1 Screen", "2 Screens", "3 Screens")
+        for (n in 1..3) {
+            val x = 260f + (n - 1) * 190f
+            val active = windowCount == n
+            ui.button(
+                "ov.screens.$n", x, 190f, 170f, 66f, labels[n - 1],
+                if (active) Theme.BTN_ACTIVE else Theme.BTN_SECONDARY, 23f,
+                if (n == 1) Icon.SCREEN else Icon.TABS
+            )
+        }
+        ui.text("How to arrange", 260f, 306f, 24f, Theme.TEXT, true)
+        ui.wrap(
+            "Turn on Arrange mode. On each screen, pinch and drag the top Move bar to move it around you, or drag the bottom-right Size corner to make it bigger or smaller. Pinch the X on an extra screen to close it.",
+            260f, 340f, 760f, 21f, Theme.TEXT_DIM, false, 4, 29f
+        )
+        ui.button(
+            "ov.screens.arrange", 260f, 456f, 380f, 66f,
+            if (arrangeMode) "Arrange mode: ON" else "Arrange mode: OFF",
+            if (arrangeMode) Theme.BTN_GOOD else Theme.BTN_PRIMARY, 23f, Icon.TARGET
+        )
+        ui.button("ov.screens.reset", 656f, 456f, 340f, 66f, "Reset positions", Theme.BTN_SECONDARY, 23f, Icon.RELOAD)
+        ui.wrap(
+            "Each screen works on its own. For example: Videos on the left screen, the Browser on the right screen. Touch each screen with your hand or mouse.",
+            260f, 548f, 620f, 19f, Theme.TEXT_FAINT, false, 2, 26f
+        )
+        ui.button("ov.close", 860f, 590f, 160f, 56f, "Done", Theme.BTN_PRIMARY, 24f, Icon.CHECK)
+    }
+
+    private fun drawArrangeHandles(ui: UiCanvas) {
+        // frame around the focused window
+        ui.roundRectStroke(4f, 4f, 1272f, 712f, 18f, 0x993D7BFF.toInt(), 5f)
+        // Move bar, top centre
+        val mx = 460f
+        val my = 12f
+        val mw = 360f
+        val mh = 56f
+        ui.roundRect(mx, my, mw, mh, 28f, 0xEE1B2A4A.toInt())
+        ui.roundRectStroke(mx + 1f, my + 1f, mw - 2f, mh - 2f, 28f, Theme.ACCENT, 2f)
+        ui.text("Move screen", 640f, my + 36f, 22f, Theme.TEXT, true, com.vrbox.player.ui.Align.CENTER)
+        ui.hit("ov.win.move", mx, my, mw, mh)
+        // Resize corner, bottom right
+        ui.roundRect(1160f, 644f, 104f, 62f, 20f, 0xEE1B2A4A.toInt())
+        ui.roundRectStroke(1161f, 645f, 102f, 60f, 20f, Theme.ACCENT, 2f)
+        ui.text("Size", 1212f, 682f, 21f, Theme.TEXT, true, com.vrbox.player.ui.Align.CENTER)
+        ui.hit("ov.win.resize", 1150f, 634f, 124f, 82f)
+        // Close button for extra windows
+        if (activeSlot != 0) {
+            ui.circle(1222f, 46f, 30f, 0xEE3A1622.toInt())
+            ui.ring(1222f, 46f, 30f, Theme.DANGER, 3f)
+            Icons.draw(ui.canvas, Icon.CLOSE, 1222f, 46f, 28f, Theme.TEXT, ui.paintForIcons())
+            ui.hit("ov.win.close", 1184f, 8f, 76f, 76f)
+        }
+        // Finish chip, bottom left
+        ui.roundRect(24f, 660f, 230f, 48f, 24f, 0xEE1B2A4A.toInt())
+        ui.roundRectStroke(25f, 661f, 228f, 46f, 24f, Theme.STROKE, 2f)
+        ui.text("Finish layout", 139f, 691f, 20f, Theme.TEXT, true, com.vrbox.player.ui.Align.CENTER)
+        ui.hit("ov.win.arrangeoff", 24f, 660f, 230f, 48f)
     }
 
     private fun handleOsdClick(id: String, now: Long) {
@@ -1191,15 +1586,79 @@ class VrSession(
     }
 
     override fun selectScene(id: String) {
+        if (id == CUSTOM_BACKGROUND_ID) {
+            if (prefs.customBgUri.isNullOrBlank()) {
+                pickBackgroundPicture()
+                return
+            }
+            prefs.sceneId = id
+            applyBackground()
+            scenesPage.dirty = true
+            sound.ok()
+            toast("Background: My picture")
+            return
+        }
         val sc = scenes.firstOrNull { it.id == id } ?: return
         prefs.sceneId = id
-        renderer.setScene(sc.id, sc.file)
+        applyBackground()
         scenesPage.dirty = true
         sound.ok()
         toast("Scene: ${sc.title}")
     }
 
     override fun currentSceneId(): String = prefs.sceneId
+
+    override fun openScreens() {
+        overlaySlot = activeSlot
+        overlay = OverlayKind.SCREENS
+        overlayDirty = true
+        sound.click()
+    }
+
+    override fun pickBackgroundPicture() {
+        val intent = Intent(activity, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            putExtra(MainActivity.EXTRA_PICK_BG, true)
+        }
+        activity.startActivity(intent)
+        activity.finish()
+    }
+
+    override fun hasCustomBackground(): Boolean = !prefs.customBgUri.isNullOrBlank()
+
+    override fun customBgThumb(): Bitmap? {
+        val uriText = prefs.customBgUri ?: return null
+        synchronized(sceneThumbs) {
+            sceneThumbs[CUSTOM_BACKGROUND_ID]?.let { return it }
+            if (!sceneThumbPending.add(CUSTOM_BACKGROUND_ID)) return null
+        }
+        executor.execute {
+            var bmp: Bitmap? = null
+            try {
+                val uri = android.net.Uri.parse(uriText)
+                val resolver = activity.contentResolver
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+                if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                    var sample = 1
+                    val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+                    while (maxDim / sample > 480) sample *= 2
+                    val opts = BitmapFactory.Options().apply {
+                        inSampleSize = sample
+                        inPreferredConfig = Bitmap.Config.RGB_565
+                    }
+                    bmp = resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+                }
+            } catch (_: Exception) {
+            }
+            synchronized(sceneThumbs) {
+                sceneThumbPending.remove(CUSTOM_BACKGROUND_ID)
+                if (bmp != null) sceneThumbs[CUSTOM_BACKGROUND_ID] = bmp
+            }
+            mainHandler.post { scenesPage.dirty = true }
+        }
+        return null
+    }
 
     override fun settingsChanged(handChanged: Boolean) {
         if (handChanged) applyHandSettings()
@@ -1210,7 +1669,11 @@ class VrSession(
     override fun isVrReady(): Boolean = headTracker.sensorAvailable
 
     override fun statusLine(): String {
-        return if (SystemClock.uptimeMillis() - lastHandSeen < 1200) "Hand tracking ready" else "Show your hand to the camera"
+        return when {
+            usingMouse -> "Mouse control active"
+            SystemClock.uptimeMillis() - lastHandSeen < 1200 -> "Hand tracking ready"
+            else -> "Show your hand to the camera, or use a mouse"
+        }
     }
 
     override fun fpsText(): String = String.format(Locale.US, "%.0f fps • hand %.0f fps", renderer.renderFps, handTracker.trackingFps)
@@ -1238,27 +1701,39 @@ class VrSession(
     // ------------------------------------------------------------------ content drawing
 
     private fun drawContent(now: Long) {
-        when (mode) {
-            Mode.HOME -> if (homePage.dirty) { homePage.draw(pageCanvas); pageUpload = true }
-            Mode.FILES -> if (filesPage.dirty) { filesPage.draw(pageCanvas); pageUpload = true }
-            Mode.SCENES -> if (scenesPage.dirty) { scenesPage.draw(pageCanvas); pageUpload = true }
-            Mode.SETTINGS -> if (settingsPage.dirty) { settingsPage.draw(pageCanvas); pageUpload = true }
-            Mode.BROWSER -> {
-                if (!renderer.hasBrowserFrame()) {
-                    if (!browserLoadingDrawn) {
-                        drawBrowserLoading(pageCanvas)
-                        pageUpload = true
-                        browserLoadingDrawn = true
+        val dirtyHome = homePage.dirty
+        val dirtyFiles = filesPage.dirty
+        val dirtyScenes = scenesPage.dirty
+        val dirtySettings = settingsPage.dirty
+        for (slot in 0 until windowCount) {
+            val w = wins[slot]
+            var redraw = false
+            when (w.mode) {
+                Mode.HOME -> if (dirtyHome || w.drawnMode != w.mode) { homePage.draw(w.canvas); redraw = true }
+                Mode.FILES -> if (dirtyFiles || w.drawnMode != w.mode) { filesPage.draw(w.canvas); redraw = true }
+                Mode.SCENES -> if (dirtyScenes || w.drawnMode != w.mode) { scenesPage.draw(w.canvas); redraw = true }
+                Mode.SETTINGS -> if (dirtySettings || w.drawnMode != w.mode) { settingsPage.draw(w.canvas); redraw = true }
+                Mode.BROWSER -> {
+                    if (!renderer.hasBrowserFrame()) {
+                        if (!browserLoadingDrawn || w.drawnMode != w.mode) {
+                            drawBrowserLoading(w.canvas)
+                            redraw = true
+                            browserLoadingDrawn = true
+                        }
+                    } else {
+                        browserLoadingDrawn = false
                     }
-                } else {
-                    browserLoadingDrawn = false
                 }
+                Mode.PLAYER -> {}
             }
-            Mode.PLAYER -> {}
-        }
-        if (pageUpload) {
-            pageUpload = false
-            renderer.uploadContentBitmap(pageCanvas.bitmap)
+            if (redraw) {
+                w.drawnMode = w.mode
+                w.upload = true
+            }
+            if (w.upload) {
+                w.upload = false
+                renderer.uploadContentBitmap(slot, w.canvas.bitmap)
+            }
         }
     }
 
@@ -1292,9 +1767,11 @@ class VrSession(
             OverlayKind.BOOKMARKS -> drawBookmarkList(ui, prefs.bookmarks, "Bookmarks", history = false)
             OverlayKind.HISTORY -> drawBookmarkList(ui, prefs.history, "History", history = true)
             OverlayKind.INFO -> drawInfo(ui)
+            OverlayKind.SCREENS -> drawScreensPanel(ui)
             OverlayKind.NONE -> {}
         }
 
+        if (arrangeMode && overlay == OverlayKind.NONE) drawArrangeHandles(ui)
         drawStatus(ui, now)
     }
 
@@ -1311,8 +1788,8 @@ class VrSession(
         val noHand = !handDetectedNow && now - lastHandSeen > 1500
         if (noHand && overlay != OverlayKind.KEYBOARD) {
             val gazeOn = prefs.gazeFallback
-            val label = if (gazeOn) "HAND NOT DETECTED  •  Gaze cursor active: look at a button for 2 seconds"
-            else "HAND NOT DETECTED  •  Show your hand in front of the rear camera opening"
+            val label = if (gazeOn) "HAND NOT DETECTED  •  Show your hand to the camera, or use a mouse  •  Gaze: look at a button for 2 s"
+            else "HAND NOT DETECTED  •  Show your hand in front of the rear camera opening, or connect a mouse"
             val tw = ui.measure(label, 21f, true) + 70f
             val x = (1280f - tw) / 2f
             ui.roundRect(x, 660f, tw, 46f, 23f, 0xDD3A2A10.toInt())
@@ -1329,7 +1806,8 @@ class VrSession(
         }
         // scene name chip in home
         if (mode == Mode.HOME && overlay == OverlayKind.NONE) {
-            val sc = scenes.firstOrNull { it.id == prefs.sceneId }?.title ?: ""
+            val sc = if (prefs.sceneId == CUSTOM_BACKGROUND_ID) "My picture"
+            else scenes.firstOrNull { it.id == prefs.sceneId }?.title ?: ""
             if (sc.isNotEmpty()) {
                 val label = "Scene: $sc"
                 val tw = ui.measure(label, 18f, true) + 30f
@@ -1599,11 +2077,13 @@ class VrSession(
         ui.text("Before you put the phone in the box", 220f, 132f, 34f, Theme.TEXT, true, com.vrbox.player.ui.Align.LEFT, 840f)
         val lines = listOf(
             "Your VR box needs an opening for the REAR camera. Hand tracking uses the rear camera to see your hand in front of you.",
+            "The mouse-arrow cursor shows where your hand or mouse points. It stays visible in the air even when you are not pointing at a screen.",
             "Pinch thumb + index finger  →  click",
-            "Pinch and move  →  scroll lists, drag sliders, pan web pages, seek videos",
-            "Open palm held 1 second  →  show / hide the menu",
-            "Swipe left / right with an open hand  →  back / forward",
-            "Closed fist held 1 second  →  recenter the view",
+            "Pinch and move  →  drag sliders, scroll lists, pan web pages, seek videos",
+            "Two fingers up (index + middle) and move up / down  →  scroll in the air",
+            "Open palm held 1 second  →  show / hide the menu.   Swipe left / right  →  back / forward.   Fist 1 s  →  recenter",
+            "Bluetooth mouse: move = pointer, left button = click / drag, wheel = scroll, right button = back",
+            "Multi-screen: Home → Multi-screen. Open 1–3 screens, then use Arrange mode to move and resize each one.",
             "If no hand is seen, look at a button for 2 seconds (gaze cursor)."
         )
         var y = 192f
