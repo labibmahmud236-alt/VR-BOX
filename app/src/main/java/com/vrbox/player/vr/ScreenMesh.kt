@@ -19,6 +19,7 @@ class ScreenMesh {
         private set
 
     val cols = 32
+    private var built = false
     private var arc = 0f
     private var radius = 1f
     private var cosHalf = 1f
@@ -28,7 +29,9 @@ class ScreenMesh {
         private set
 
     fun rebuild(w: Float, h: Float, c: Float, d: Float): Boolean {
-        if (w == width && h == height && c == curve && d == distance) return false
+        // The first call must always build, even when the values equal the defaults,
+        // otherwise [vertices] stays all zeros and the floating screen is invisible.
+        if (built && w == width && h == height && c == curve && d == distance) return false
         width = w
         height = h
         curve = c
@@ -43,6 +46,7 @@ class ScreenMesh {
             cosHalf = cos(arc / 2f)
         }
         build()
+        built = true
         return true
     }
 

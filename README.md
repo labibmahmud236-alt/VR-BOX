@@ -10,11 +10,27 @@ ExoPlayer · Mozilla GeckoView (Firefox engine) · CameraX · minSdk 26 (Android
 
 ---
 
+## Version 1.1.0 changes
+
+* **Fixed: black VR screen.** ExoPlayer was called from the GL thread, which throws
+  "Player is accessed on the wrong thread". That exception aborted GL setup, so nothing was ever
+  drawn inside VR. `VideoPlayer` now posts every player call to the main thread and the GL
+  thread reads cached values.
+* **Fixed: invisible floating screen.** `ScreenMesh.rebuild()` skipped the first build when the
+  values equalled the defaults, so the screen had zero-size vertices and the UI, overlay and
+  video screen could not be seen. It now always builds on the first call.
+* Renderer hardening: each shader is created separately (a missing video-texture extension no
+  longer blocks the whole renderer), a failing session tick or draw call is logged instead of
+  stopping the frame, and the scene placeholder is visibly dark blue, not black.
+* **New: in-app updater** (GitHub Releases check, update window, download with progress,
+  installer hand-off). See "Updating the app".
+
 ## ⚠️ Test status — read this first
 
 **This project was compiled and packaged in a cloud build machine. It has NOT been run on a
 real phone or in a real VR box.** There was no device and no emulator available while it was
-written. That means:
+written. Version 1.1.0 fixes the black-screen bugs reported from a real phone, but the fix was
+checked by code reading and a clean build only — not on a device. That means:
 
 * The APK builds cleanly (`assembleDebug` / `assembleRelease` → `BUILD SUCCESSFUL`) and is signed.
 * Unit-level logic (finger geometry, pinch detection, smoothing, matrix math, repo parsing) was
@@ -61,6 +77,11 @@ Things most likely to need a tweak on a first device run, honestly:
   fingertip crosshair, "HAND DETECTED / NO HAND", pinch indicator and sliders for hand reach,
   hand speed and cursor smoothing. Saved permanently.
 * **Enter VR** button.
+* **In-app updater** (see "Updating the app" below): the app checks GitHub Releases on every
+  launch. If a newer version is published, an "Update available" window opens with the release
+  notes and an **Update now** button. It downloads the new APK and opens the Android installer;
+  tap **Install** there and the app is updated in place. **Check for updates** next to the
+  version number runs the same check on demand.
 
 ### Inside VR
 Everything below is drawn on a virtual screen in front of you and placed against the selected
@@ -169,7 +190,8 @@ Every asset is CC0 1.0 (public domain dedication). Full source links are in
 4. **Release key.** The release APK in the GitHub release is signed with a locally generated
    keystore that is **not** committed (see `.gitignore`: `keystore.properties`, `*.jks`). With
    the same key not present, later builds of the repo fall back to the debug key, which is
-   installable but is a different signature — uninstall before installing such a build.
+   installable but is a different signature — uninstall before installing such a build, and the
+   in-app updater only works between builds with the same signing key.
 5. **MainActivity layout** is built in code (no XML layouts beyond themes) to keep the number of
    resource files small; the in-VR UI is a Canvas-drawn 1280×720 bitmap toolkit with hit
    testing, drawn in the same resolution units as the browser virtual display.
@@ -215,6 +237,36 @@ The APK is ~205 MB because GeckoView carries two ABIs of the Firefox engine.
    then **Back to VR**.
 4. Put the phone into the VR box in landscape. Put the box on; the screen shows two lens views.
 
+## Updating the app
+
+VR Box Player updates itself from its own GitHub Releases page
+(`https://github.com/labibmahmud236-alt/VR-BOX/releases/latest`, `UpdateManager.kt`):
+
+1. On every launch the 2D setup screen asks the GitHub API for the newest release (its tag is
+   the version, for example `v1.1.0`; an `.apk` asset must be attached; the release body is the
+   "What's new" text). It is compared with the installed version.
+2. When the release is newer, the **Update available** window opens: version, size, what's new,
+   and **Update now** / **Later**. "Later" closes the window; the next launch offers it again.
+3. **Update now** downloads the APK to
+   `Android/data/com.vrbox.player/files/Download/updates/` with a progress bar (no storage
+   permission needed) and checks the downloaded size against the release asset.
+4. The first time, Android asks to allow "install unknown apps" for VR Box Player; the app
+   opens that settings page, and when you come back it continues automatically.
+5. Android's installer opens. Tap **Install** and the app is replaced in place — inside the app,
+   no browser and no file manager are needed.
+
+Honest limits:
+* An update only installs over the old version when both APKs are signed with the **same key**.
+  The GitHub release APKs are signed with the same release key, so they update each other.
+  A build made locally with the debug key cannot replace the release build (uninstall first).
+* The update check needs internet. The APK is downloaded from GitHub; the app does not verify
+  the APK signature by itself — Android does that at install time and refuses a mismatched APK.
+* This flow (check, download, installer hand-off) was compiled and reasoned through but **not
+  run on a phone** by the author, like the rest of the app.
+* To publish an update: raise `versionCode` / `versionName` in `app/build.gradle.kts`, build
+  `assembleRelease`, and create a GitHub release whose tag is `v<versionName>` with the APK
+  attached.
+
 ## Permissions
 
 | Permission | Why |
@@ -225,6 +277,7 @@ The APK is ~205 MB because GeckoView carries two ABIs of the Firefox engine.
 | MANAGE_EXTERNAL_STORAGE | Delete videos from inside VR without a system dialog; find videos in Download and all folders |
 | INTERNET, ACCESS_NETWORK_STATE | Browser and YouTube |
 | HIGH_SAMPLING_RATE_SENSORS | Head tracking |
+| REQUEST_INSTALL_PACKAGES | In-app updater: open the Android installer for the downloaded APK |
 | WAKE_LOCK, MODIFY_AUDIO_SETTINGS | Keep screen on; audio focus / volume |
 
 All hand processing is on-device (MediaPipe). Nothing is sent anywhere by this app.
@@ -248,6 +301,7 @@ app/src/main/java/com/vrbox/player/
   core/SceneRepository.kt 12 scene list from scenes.json
   core/SoundFx.kt          click / success / error tones
   core/VoiceInput.kt       speech recognizer bridge
+  update/UpdateManager.kt  GitHub release check + APK download for the in-app updater
 app/src/main/assets/      scenes.json, scenes/*.jpg, hand_landmarker.task
 ```
 

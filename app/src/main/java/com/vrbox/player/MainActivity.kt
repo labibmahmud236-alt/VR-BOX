@@ -1,6 +1,7 @@
 package com.vrbox.player
 
 import android.Manifest
+import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -21,6 +22,7 @@ import android.view.ViewGroup
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
@@ -29,6 +31,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -37,6 +40,11 @@ import com.vrbox.player.core.AppPrefs
 import com.vrbox.player.hand.HandObservation
 import com.vrbox.player.hand.HandTracker
 import com.vrbox.player.media.VideoRepository
+import com.vrbox.player.update.UpdateInfo
+import com.vrbox.player.update.UpdateManager
+import java.io.File
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Normal 2D setup screen. Everything that needs Android system dialogs or permissions happens
@@ -56,6 +64,15 @@ class MainActivity : AppCompatActivity() {
     private var calibrationActive = false
     private var root: FrameLayout? = null
 
+    // in-app updater
+    private lateinit var updateManager: UpdateManager
+    private var updateChecking = false
+    private var autoUpdateChecked = false
+    private var updateDialog: AlertDialog? = null
+    private var updateStatusView: TextView? = null
+    private var checkUpdateBtn: Button? = null
+    private var pendingUpdateInstall: File? = null
+
     private val permLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { _ ->
         refreshStatus()
         maybeRequestAllFiles()
@@ -69,6 +86,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         prefs = AppPrefs(this)
         repo = VideoRepository(this)
+        updateManager = UpdateManager(this)
         hideSystemBars()
         root = FrameLayout(this)
         setContentView(root)
@@ -188,6 +206,25 @@ class MainActivity : AppCompatActivity() {
             topMargin = dp(12)
         })
 
+        // ---- update row: in-app updater (checks GitHub Releases) ----
+        val updateRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val bUpdate = button("Check for updates", 0xFF243152.toInt(), sizeSp = 14f).also {
+            it.setOnClickListener { checkForUpdate(auto = false) }
+        }
+        checkUpdateBtn = bUpdate
+        updateRow.addView(bUpdate, LinearLayout.LayoutParams(dp(170), dp(42)))
+        val status = textView("Version ${BuildConfig.VERSION_NAME}", 13f, 0xFF6F7C99.toInt()).apply {
+            setPadding(dp(10), 0, 0, 0)
+        }
+        updateStatusView = status
+        updateRow.addView(status, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        left.addView(updateRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(10)
+        })
+
         left.addView(textView("Permissions are asked only once, here. Inside VR no Android dialog can appear, so video access and all-files access are needed for browsing and deleting videos.", 13f, 0xFF6F7C99.toInt()).apply {
             setPadding(0, dp(8), 0, 0)
         })
@@ -296,6 +333,17 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         refreshStatus()
         if (calibrationActive) startCalibrationCamera()
+        // Check GitHub for a newer version on every launch; the update window opens if one exists.
+        if (!autoUpdateChecked) {
+            autoUpdateChecked = true
+            checkForUpdate(auto = true)
+        }
+        // Continue an update that was waiting for the "install unknown apps" permission.
+        val waiting = pendingUpdateInstall
+        if (waiting != null && canInstallPackages()) {
+            pendingUpdateInstall = null
+            installApk(waiting)
+        }
     }
 
     override fun onPause() {
@@ -304,6 +352,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        try {
+            updateDialog?.dismiss()
+        } catch (_: Exception) {
+        }
         calibrationTracker?.close()
         calibrationTracker = null
         super.onDestroy()
@@ -433,6 +485,141 @@ class MainActivity : AppCompatActivity() {
         val preview = calibrationOverlay?.parent?.let { (it as? FrameLayout)?.getChildAt(0) as? PreviewView } ?: return
         val rotation = if (Build.VERSION.SDK_INT >= 30) display?.rotation ?: 0 else @Suppress("DEPRECATION") windowManager.defaultDisplay.rotation
         tracker.start(this, preview, rotation)
+    }
+
+    // ------------------------------------------------------------------ in-app updater
+
+    /** Asks GitHub Releases for the newest APK and opens the update window if it is newer. */
+    private fun checkForUpdate(auto: Boolean) {
+        if (updateChecking) return
+        updateChecking = true
+        checkUpdateBtn?.isEnabled = false
+        if (!auto) updateStatusView?.text = "Checking for updates…"
+        Thread {
+            val info = updateManager.fetchLatest()
+            runOnUiThread {
+                updateChecking = false
+                checkUpdateBtn?.isEnabled = true
+                when {
+                    info == null -> {
+                        if (!auto) {
+                            updateStatusView?.text = "Could not check for updates. Check the internet connection."
+                            Toast.makeText(this, "Could not check for updates", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    !UpdateManager.isNewer(info.versionName, BuildConfig.VERSION_NAME) -> {
+                        updateStatusView?.text = "Version ${BuildConfig.VERSION_NAME} — up to date"
+                        if (!auto) {
+                            Toast.makeText(this, "You have the latest version (v${BuildConfig.VERSION_NAME})", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    else -> {
+                        updateStatusView?.text = "Update available: v${info.versionName} (installed v${BuildConfig.VERSION_NAME})"
+                        if (!isFinishing) showUpdateDialog(info)
+                    }
+                }
+            }
+        }.start()
+    }
+
+    private fun showUpdateDialog(info: UpdateInfo) {
+        try {
+            if (updateDialog?.isShowing == true) updateDialog?.dismiss()
+        } catch (_: Exception) {
+        }
+        val notes = info.notes.trim().let { if (it.length > 1200) it.take(1200) + "…" else it }
+        val size = if (info.apkSize > 0) String.format(Locale.US, "\nDownload size: %.1f MB", info.apkSize / 1048576.0) else ""
+        val msg = buildString {
+            append("A new version of VR Box Player is available.\n\n")
+            append("New version: v${info.versionName}\n")
+            append("Installed version: v${BuildConfig.VERSION_NAME}$size\n")
+            if (notes.isNotEmpty()) {
+                append("\nWhat's new:\n")
+                append(notes)
+                append("\n")
+            }
+            append("\nTap “Update now”. The app downloads the update and then opens the Android install screen. Tap “Install” there to finish.")
+        }
+        updateDialog = AlertDialog.Builder(this)
+            .setTitle("Update available")
+            .setMessage(msg)
+            .setPositiveButton("Update now") { _, _ -> startUpdateDownload(info) }
+            .setNegativeButton("Later", null)
+            .setCancelable(true)
+            .show()
+    }
+
+    private fun startUpdateDownload(info: UpdateInfo) {
+        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }
+        val label = textView("Starting download…", 14f, 0xFFA9B6D0.toInt())
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(16), dp(24), dp(4))
+            addView(label)
+            addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10) })
+        }
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("Downloading update v${info.versionName}")
+            .setView(box)
+            .setCancelable(false)
+            .setNegativeButton("Cancel", null)
+            .create()
+        dlg.show()
+        val cancel = AtomicBoolean(false)
+        dlg.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
+            cancel.set(true)
+            dlg.dismiss()
+        }
+        Thread {
+            val file = updateManager.downloadApk(info, { p ->
+                runOnUiThread {
+                    if (!cancel.get()) {
+                        val pct = (p * 100).toInt().coerceIn(0, 100)
+                        bar.progress = pct
+                        label.text = "Downloaded $pct%"
+                    }
+                }
+            }, cancel)
+            runOnUiThread {
+                try {
+                    if (dlg.isShowing) dlg.dismiss()
+                } catch (_: Exception) {
+                }
+                if (cancel.get() || isFinishing || isDestroyed) return@runOnUiThread
+                if (file == null) {
+                    Toast.makeText(this, "Update download failed. Check the internet connection and try again.", Toast.LENGTH_LONG).show()
+                    return@runOnUiThread
+                }
+                if (canInstallPackages()) {
+                    installApk(file)
+                } else {
+                    pendingUpdateInstall = file
+                    Toast.makeText(this, "Allow “VR Box Player” to install unknown apps, then come back to finish the update.", Toast.LENGTH_LONG).show()
+                    try {
+                        startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+                    } catch (_: Exception) {
+                        Toast.makeText(this, "Open Settings → Apps → VR Box Player → Install unknown apps and allow it.", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }.start()
+    }
+
+    private fun canInstallPackages(): Boolean =
+        Build.VERSION.SDK_INT < 26 || packageManager.canRequestPackageInstalls()
+
+    /** Opens the Android installer for the downloaded APK (the user taps Install there). */
+    private fun installApk(file: File) {
+        try {
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(intent)
+        } catch (e: Exception) {
+            Toast.makeText(this, "Could not open the installer: ${e.message ?: "unknown error"}", Toast.LENGTH_LONG).show()
+        }
     }
 
     companion object {

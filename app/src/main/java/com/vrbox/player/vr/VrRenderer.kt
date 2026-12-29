@@ -75,8 +75,10 @@ class VrRenderer(
     private val mesh = ScreenMesh()
     private var screenVboDirty = true
 
-    // ---- GL objects ----
+    // ------------------------------------------------------------------ GL objects
     private var glReady = false
+    private var oesSupported = false
+    private var frameErrorCount = 0
     private var viewW = 1
     private var viewH = 1
     private var eyeW = 1
@@ -151,21 +153,28 @@ class VrRenderer(
         sceneRequested = id
         ioExecutor.execute {
             try {
-                val opts = BitmapFactory.Options().apply {
-                    inPreferredConfig = Bitmap.Config.ARGB_8888
-                    inScaled = false
-                }
-                val bmp = context.assets.open(file).use { BitmapFactory.decodeStream(it, null, opts) }
+                var bmp = decodeScene(file, 1)
+                if (bmp == null) bmp = decodeScene(file, 2)
                 if (bmp != null) {
                     pendingSceneId = id
                     pendingSceneBitmap = bmp
+                    Log.i(TAG, "Scene decoded: $id ${bmp.width}x${bmp.height}")
                 } else {
                     Log.w(TAG, "Scene decode returned null: $file")
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 Log.w(TAG, "Scene load failed: $file", e)
             }
         }
+    }
+
+    private fun decodeScene(file: String, sample: Int): Bitmap? {
+        val opts = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+            inSampleSize = sample
+            inScaled = false
+        }
+        return context.assets.open(file).use { BitmapFactory.decodeStream(it, null, opts) }
     }
 
     override fun setContentKind(kind: Int, sbs: Boolean, flip: Boolean) {
@@ -199,7 +208,8 @@ class VrRenderer(
         try {
             setupGl()
             glReady = true
-        } catch (e: Exception) {
+            Log.i(TAG, "GL ready (oes=$oesSupported)")
+        } catch (e: Throwable) {
             glReady = false
             Log.e(TAG, "GL setup failed", e)
         }
@@ -211,14 +221,24 @@ class VrRenderer(
         eyeW = (viewW / 2).coerceAtLeast(1)
         eyeH = viewH
         setupEyeTargets()
+        Log.i(TAG, "onSurfaceChanged: ${viewW}x${viewH}, eye ${eyeW}x${eyeH}")
     }
 
     override fun onDrawFrame(gl: GL10?) {
         val now = android.os.SystemClock.uptimeMillis()
-        delegate?.onTick(now)
+        // A failure in the session logic must never stop the renderer from drawing.
+        try {
+            delegate?.onTick(now)
+        } catch (e: Throwable) {
+            if (frameErrorCount++ % 60 == 0) Log.e(TAG, "session tick failed", e)
+        }
         if (!glReady) return
-        uploadPending()
-        drawFrame(now)
+        try {
+            uploadPending()
+            drawFrame(now)
+        } catch (e: Throwable) {
+            if (frameErrorCount++ % 60 == 0) Log.e(TAG, "draw failed", e)
+        }
         countFps(now)
     }
 
@@ -235,12 +255,25 @@ class VrRenderer(
     // ------------------------------------------------------------------ setup
 
     private fun setupGl() {
-        pSphere = makeProgram(SHADER_VS, SHADER_SPHERE_FS, arrayOf("uMVP", "uTex", "uUvScale", "uUvOffset", "uDim"))
-        pSphereOes = makeProgram(SHADER_VS, SHADER_OES_FS, arrayOf("uMVP", "uTex", "uTexMatrix", "uUvScale", "uUvOffset", "uFlip"))
-        pScreen = makeProgram(SHADER_VS, SHADER_SCREEN_FS, arrayOf("uMVP", "uTex"))
-        pScreenOes = makeProgram(SHADER_VS, SHADER_OES_FS, arrayOf("uMVP", "uTex", "uTexMatrix", "uUvScale", "uUvOffset", "uFlip"))
-        pDistort = makeProgram(SHADER_DISTORT_VS, SHADER_DISTORT_FS, arrayOf("uEye", "uLens", "uAspect", "uZ", "uBrightness"))
-        pCursor = makeProgram(SHADER_VS, SHADER_SCREEN_FS, arrayOf("uMVP", "uTex"))
+        // The external-OES shader is only for video. If this device lacks the extension the
+        // video is skipped, but the rest of the renderer must keep working.
+        val exts = GLES30.glGetString(GLES30.GL_EXTENSIONS) ?: ""
+        oesSupported = exts.contains("GL_OES_EGL_image_external_essl3") || exts.contains("GL_OES_EGL_image_external")
+
+        // Each program is created separately: one failing shader must not black out everything.
+        pSphere = makeProgramSafe(SHADER_VS, SHADER_SPHERE_FS, arrayOf("uMVP", "uTex", "uUvScale", "uUvOffset", "uDim"), "sphere")
+        pScreen = makeProgramSafe(SHADER_VS, SHADER_SCREEN_FS, arrayOf("uMVP", "uTex"), "screen")
+        pCursor = makeProgramSafe(SHADER_VS, SHADER_SCREEN_FS, arrayOf("uMVP", "uTex"), "cursor")
+        pDistort = makeProgramSafe(SHADER_DISTORT_VS, SHADER_DISTORT_FS, arrayOf("uEye", "uLens", "uAspect", "uZ", "uBrightness"), "distort")
+        pScreenOes = if (oesSupported) {
+            makeProgramSafe(SHADER_VS, SHADER_OES_FS, arrayOf("uMVP", "uTex", "uTexMatrix", "uUvScale", "uUvOffset", "uFlip"), "screen-oes")
+        } else {
+            0
+        }
+        pSphereOes = pScreenOes
+        if (pSphere == 0 || pScreen == 0 || pDistort == 0 || pCursor == 0) {
+            throw RuntimeException("Core shaders failed (sphere=$pSphere screen=$pScreen distort=$pDistort cursor=$pCursor)")
+        }
 
         // Sphere (radius 50, equirectangular uv)
         val cols = 64
@@ -301,8 +334,8 @@ class VrRenderer(
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_REPEAT)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA, 16, 8, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null)
-        // clear to dark blue so the first frame is not garbage
-        val clear = java.nio.ByteBuffer.allocateDirect(16 * 8 * 4).also { it.put(0, 0x20.toByte()); it.put(1, 0x18.toByte()); it.put(2, 0x0B.toByte()); it.put(3, 0xFF.toByte()) }
+        // clear to dark blue so the first frame is not garbage (and not pure black)
+        val clear = java.nio.ByteBuffer.allocateDirect(16 * 8 * 4).also { it.put(0, 0x4A.toByte()); it.put(1, 0x3A.toByte()); it.put(2, 0x2A.toByte()); it.put(3, 0xFF.toByte()) }
         GLES30.glTexSubImage2D(GLES30.GL_TEXTURE_2D, 0, 0, 0, 16, 8, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, clear)
 
         for (t in intArrayOf(contentTex, overlayTex, browserTex, cursorTex, dwellTex)) {
@@ -323,14 +356,33 @@ class VrRenderer(
         // Video SurfaceTexture for ExoPlayer
         val st = SurfaceTexture(videoTex)
         cursorSt = st
-        delegate?.onVideoSurface(st)
+        try {
+            delegate?.onVideoSurface(st)
+        } catch (e: Throwable) {
+            Log.w(TAG, "video surface attach failed", e)
+        }
 
         contentDirty = false
         pendingContent = null
         overlayDirty = false
         pendingOverlay = null
         // Textures are empty after (re)creation; the session re-sends its bitmaps and the scene.
-        delegate?.onGlReady()
+        try {
+            delegate?.onGlReady()
+        } catch (e: Throwable) {
+            Log.w(TAG, "onGlReady failed", e)
+        }
+    }
+
+    private fun makeProgramSafe(vs: String, fs: String, uniforms: Array<String>, what: String): Int {
+        return try {
+            val id = makeProgram(vs, fs, uniforms)
+            Log.i(TAG, "Shader ok: $what")
+            id
+        } catch (e: Throwable) {
+            Log.e(TAG, "Shader failed: $what", e)
+            0
+        }
     }
 
     private fun makeProgram(vs: String, fs: String, uniforms: Array<String>): Int {
@@ -567,10 +619,10 @@ class VrRenderer(
 
             // 2) main content
             when (contentKind) {
-                CONTENT_VIDEO_180 -> drawSphere(
+                CONTENT_VIDEO_180 -> if (pSphereOes != 0) drawSphere(
                     pSphereOes, mvp, videoTex, 2f, 1f, -0.5f, 0f, 1f, 0f
                 )
-                CONTENT_VIDEO_360 -> drawSphere(
+                CONTENT_VIDEO_360 -> if (pSphereOes != 0) drawSphere(
                     pSphereOes, mvp, videoTex, 1f, 1f, 0f, 0f, 1f, 0f
                 )
                 else -> {
@@ -581,9 +633,11 @@ class VrRenderer(
                     Matrix.multiplyMM(mvp, 0, proj, 0, mm, 0)
                     when (contentKind) {
                         CONTENT_VIDEO, CONTENT_VIDEO_SBS -> {
-                            val off = if (videoSbs && eye == 1) 0.5f else 0f
-                            val sx = if (videoSbs) 0.5f else 1f
-                            drawScreen(pScreenOes, mvp, videoTex, sx, 1f, off, 0f, 1f, videoFlip)
+                            if (pScreenOes != 0) {
+                                val off = if (videoSbs && eye == 1) 0.5f else 0f
+                                val sx = if (videoSbs) 0.5f else 1f
+                                drawScreen(pScreenOes, mvp, videoTex, sx, 1f, off, 0f, 1f, videoFlip)
+                            }
                         }
                         CONTENT_BROWSER -> drawScreen(pScreen, mvp, browserTex, 1f, 1f, 0f, 0f, 1f, false)
                         else -> drawScreen(pScreen, mvp, contentTex, 1f, 1f, 0f, 0f, 1f, false)
@@ -701,7 +755,7 @@ class VrRenderer(
 
     private fun drawCursor(projIn: FloatArray, eyeViewIn: FloatArray) {
         val wp = mesh.worldPoint(cursorU, cursorV)
-        val dist = mesh.distance - wp[2]
+        val dist = (wp[2] + mesh.distance).coerceAtLeast(0.2f)
         val half = (0.0115f * dist + 0.006f).coerceIn(0.015f, 0.09f)
         val r = head.rightWorld()
         val u = head.upWorld()
@@ -810,9 +864,13 @@ void main() {
 """
 
         private const val SHADER_OES_FS = """#version 300 es
-#extension GL_OES_EGL_image_external_essl3 : require
+#extension GL_OES_EGL_image_external_essl3 : enable
 precision highp float;
+#ifdef GL_OES_EGL_image_external_essl3
 uniform samplerExternalOES uTex;
+#else
+uniform sampler2D uTex;
+#endif
 uniform mat4 uTexMatrix;
 uniform vec2 uUvScale;
 uniform vec2 uUvOffset;

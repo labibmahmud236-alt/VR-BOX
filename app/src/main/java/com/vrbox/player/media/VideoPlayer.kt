@@ -2,7 +2,8 @@ package com.vrbox.player.media
 
 import android.content.Context
 import android.graphics.SurfaceTexture
-import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.view.Surface
 import androidx.media3.common.AudioAttributes
@@ -21,27 +22,42 @@ data class SubCue(val startMs: Long, val endMs: Long, val text: String)
  *
  * Subtitles: a sibling .srt file with the same base name (next to the video or in Download/)
  * is parsed here and drawn by the renderer, so no extra player view is needed.
+ *
+ * Threading: ExoPlayer must only be used on the thread that built it (the main thread), while
+ * the VR session calls this class from the GL thread. Every player call is therefore posted to
+ * the main thread, and the getters return cached values that the main thread keeps up to date.
  */
 class VideoPlayer(private val context: Context, private val prefs: AppPrefs) {
 
+    private val main = Handler(Looper.getMainLooper())
     val player: ExoPlayer = ExoPlayer.Builder(context).build()
     private var surfaceTexture: SurfaceTexture? = null
     private var surface: Surface? = null
 
-    var current: VideoItem? = null
+    @Volatile var current: VideoItem? = null
         private set
     var playlist: List<VideoItem> = emptyList()
         private set
 
-    /** Called when the playlist ends or a file fails. */
-    var onEnded: (() -> Unit)? = null
-    var onError: ((String) -> Unit)? = null
-    var onChanged: (() -> Unit)? = null
+    /** Called when the playlist ends or a file fails. May be called on the main thread. */
+    @Volatile var onEnded: (() -> Unit)? = null
+    @Volatile var onError: ((String) -> Unit)? = null
+    @Volatile var onChanged: (() -> Unit)? = null
 
     var subtitleEnabled = true
-    private var cues: List<SubCue> = emptyList(  )
+    private var cues: List<SubCue> = emptyList()
     private var lastSaveTime = 0L
-    private var pendingSeekOnTransition = -1L
+    private var lastCacheTime = 0L
+
+    // Cached player state (written on the main thread, read from the GL thread).
+    @Volatile private var cachedPosition = 0L
+    @Volatile private var cachedDuration = C.TIME_UNSET
+    @Volatile private var cachedPlaying = false
+    @Volatile private var cachedVolume = 1f
+    @Volatile private var cachedEnded = false
+    @Volatile private var cachedHasNext = false
+    @Volatile private var cachedHasPrev = false
+    @Volatile private var released = false
 
     init {
         player.setAudioAttributes(
@@ -53,11 +69,13 @@ class VideoPlayer(private val context: Context, private val prefs: AppPrefs) {
         )
         player.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
+                refreshCache()
                 if (playbackState == Player.STATE_ENDED) onEnded?.invoke()
                 onChanged?.invoke()
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
+                refreshCache()
                 onChanged?.invoke()
             }
 
@@ -72,27 +90,83 @@ class VideoPlayer(private val context: Context, private val prefs: AppPrefs) {
                         if (pos > 0) player.seekTo(pos)
                     }
                 }
+                refreshCache()
+                onChanged?.invoke()
+            }
+
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int
+            ) {
+                refreshCache()
                 onChanged?.invoke()
             }
 
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                refreshCache()
                 onError?.invoke(error.errorCodeName + ": " + (error.message ?: "playback error"))
                 onChanged?.invoke()
+            }
+
+            override fun onEvents(player: Player, events: Player.Events) {
+                refreshCache()
             }
         })
     }
 
-    /** Called once from the GL thread with the texture created by the renderer. */
-    fun attachTexture(st: SurfaceTexture) {
+    /** Runs [block] on the main thread unless the player has been released. */
+    private fun post(block: () -> Unit) {
+        if (released) return
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            if (!released) block()
+        } else {
+            main.post { if (!released) block() }
+        }
+    }
+
+    /** Main thread only. Copies the player state into the cached fields. */
+    private fun refreshCache() {
+        if (released) return
         try {
-            surface?.release()
+            cachedPosition = player.currentPosition.coerceAtLeast(0L)
+            cachedDuration = player.duration
+            cachedVolume = player.volume
+            cachedPlaying = player.playWhenReady &&
+                player.playbackState != Player.STATE_ENDED && player.playbackState != Player.STATE_IDLE
+            cachedEnded = player.playbackState == Player.STATE_ENDED
+            cachedHasNext = player.hasNextMediaItem()
+            cachedHasPrev = player.hasPreviousMediaItem()
         } catch (_: Exception) {
         }
+    }
+
+    /** Called once from the GL thread with the texture created by the renderer. */
+    fun attachTexture(st: SurfaceTexture) {
         surfaceTexture = st
-        st.setDefaultBufferSize(1280, 720)
+        try {
+            st.setDefaultBufferSize(1280, 720)
+        } catch (_: Exception) {
+        }
         val s = Surface(st)
-        surface = s
-        player.setVideoSurface(s)
+        main.post {
+            if (released) {
+                try {
+                    s.release()
+                } catch (_: Exception) {
+                }
+                return@post
+            }
+            try {
+                surface?.release()
+            } catch (_: Exception) {
+            }
+            surface = s
+            try {
+                player.setVideoSurface(s)
+            } catch (_: Exception) {
+            }
+        }
     }
 
     /** Call on the GL thread every frame while a video is active. */
@@ -117,17 +191,24 @@ class VideoPlayer(private val context: Context, private val prefs: AppPrefs) {
 
     fun play(items: List<VideoItem>, index: Int) {
         if (items.isEmpty()) return
-        val idx = index.coerceIn(0, items.size - 1)
+        val snapshot = items
+        val idx = index.coerceIn(0, snapshot.size - 1)
         current?.let { saveResume(it) }
-        playlist = items
-        val mediaItems = items.map { MediaItem.Builder().setUri(it.uri).setMediaId(it.id.toString()).build() }
-        val target = items[idx]
+        playlist = snapshot
+        val target = snapshot[idx]
         current = target
         loadSubtitle(target)
+        val mediaItems = snapshot.map { MediaItem.Builder().setUri(it.uri).setMediaId(it.id.toString()).build() }
         val resume = prefs.getResume(target.id).coerceAtMost((target.durationMs - 4000L).coerceAtLeast(0L))
-        player.setMediaItems(mediaItems, idx, resume)
-        player.prepare()
-        player.playWhenReady = true
+        cachedPosition = resume
+        cachedDuration = target.durationMs
+        post {
+            player.setMediaItems(mediaItems, idx, resume)
+            player.prepare()
+            player.playWhenReady = true
+            refreshCache()
+            onChanged?.invoke()
+        }
         onChanged?.invoke()
     }
 
@@ -137,67 +218,98 @@ class VideoPlayer(private val context: Context, private val prefs: AppPrefs) {
     }
 
     fun togglePlay() {
-        if (player.playbackState == Player.STATE_ENDED) {
-            player.seekTo(0)
-            player.playWhenReady = true
-        } else {
-            player.playWhenReady = !player.playWhenReady
-            if (player.playbackState == Player.STATE_IDLE) player.prepare()
+        post {
+            if (player.playbackState == Player.STATE_ENDED) {
+                player.seekTo(0)
+                player.playWhenReady = true
+            } else {
+                player.playWhenReady = !player.playWhenReady
+                if (player.playbackState == Player.STATE_IDLE) player.prepare()
+            }
+            refreshCache()
+            onChanged?.invoke()
         }
-        onChanged?.invoke()
     }
 
     fun pause() {
-        player.playWhenReady = false
+        post {
+            player.playWhenReady = false
+            refreshCache()
+            onChanged?.invoke()
+        }
     }
 
     fun resume() {
-        player.playWhenReady = true
+        post {
+            if (cachedEnded) player.seekTo(0)
+            player.playWhenReady = true
+            refreshCache()
+            onChanged?.invoke()
+        }
     }
 
     val isPlaying: Boolean
-        get() = player.playWhenReady && player.playbackState != Player.STATE_ENDED && player.playbackState != Player.STATE_IDLE
+        get() = cachedPlaying
 
     val durationMs: Long
         get() {
-            val d = player.duration
+            val d = cachedDuration
             return if (d != C.TIME_UNSET && d > 0) d else current?.durationMs ?: 0L
         }
 
     val positionMs: Long
-        get() = player.currentPosition.coerceAtLeast(0L)
+        get() = cachedPosition
 
     fun seekTo(ms: Long) {
         val d = durationMs
-        player.seekTo(if (d > 0) ms.coerceIn(0L, d) else ms.coerceAtLeast(0L))
-        onChanged?.invoke()
+        val target = if (d > 0) ms.coerceIn(0L, d) else ms.coerceAtLeast(0L)
+        cachedPosition = target
+        post {
+            val dur = player.duration
+            player.seekTo(if (dur != C.TIME_UNSET && dur > 0) target.coerceIn(0L, dur) else target.coerceAtLeast(0L))
+            refreshCache()
+            onChanged?.invoke()
+        }
     }
 
     fun seekBy(deltaMs: Long) = seekTo(positionMs + deltaMs)
 
     fun next() {
-        if (player.hasNextMediaItem()) {
-            saveResumeCurrent()
-            player.seekToNextMediaItem()
-            player.playWhenReady = true
+        post {
+            if (player.hasNextMediaItem()) {
+                saveResumeCurrent()
+                player.seekToNextMediaItem()
+                player.playWhenReady = true
+            }
+            refreshCache()
+            onChanged?.invoke()
         }
     }
 
     fun previous() {
-        if (player.hasPreviousMediaItem()) {
-            saveResumeCurrent()
-            player.seekToPreviousMediaItem()
-            player.playWhenReady = true
-        } else {
-            seekTo(0)
+        post {
+            if (player.hasPreviousMediaItem()) {
+                saveResumeCurrent()
+                player.seekToPreviousMediaItem()
+                player.playWhenReady = true
+            } else {
+                player.seekTo(0)
+            }
+            refreshCache()
+            onChanged?.invoke()
         }
     }
 
-    fun volume(): Float = player.volume
+    fun volume(): Float = cachedVolume
 
     fun setVolume(v: Float) {
-        player.volume = v.coerceIn(0f, 1f)
-        onChanged?.invoke()
+        val clamped = v.coerceIn(0f, 1f)
+        cachedVolume = clamped
+        post {
+            player.volume = clamped
+            refreshCache()
+            onChanged?.invoke()
+        }
     }
 
     fun enableSubtitles(on: Boolean) {
@@ -280,30 +392,38 @@ class VideoPlayer(private val context: Context, private val prefs: AppPrefs) {
         }
     }
 
-    /** Call frequently from the render loop; saves the resume position about once a second. */
+    /** Call frequently from the render loop; refreshes the cached position and saves resume state. */
     fun tick() {
         val now = SystemClock.uptimeMillis()
-        if (now - lastSaveTime >= 1000L) {
-            lastSaveTime = now
-            if (current != null && player.playWhenReady && player.playbackState == Player.STATE_READY) {
+        if (now - lastCacheTime < 300L) return
+        lastCacheTime = now
+        val save = now - lastSaveTime >= 1000L
+        if (save) lastSaveTime = now
+        post {
+            refreshCache()
+            if (save && current != null && player.playWhenReady && player.playbackState == Player.STATE_READY) {
                 saveResumeCurrent()
             }
         }
     }
 
     fun release() {
-        try {
-            saveResumeCurrent()
-        } catch (_: Exception) {
+        val finish = {
+            try {
+                saveResumeCurrent()
+            } catch (_: Exception) {
+            }
+            released = true
+            try {
+                player.release()
+            } catch (_: Exception) {
+            }
+            try {
+                surface?.release()
+            } catch (_: Exception) {
+            }
+            surface = null
         }
-        try {
-            player.release()
-        } catch (_: Exception) {
-        }
-        try {
-            surface?.release()
-        } catch (_: Exception) {
-        }
-        surface = null
+        if (Looper.myLooper() == Looper.getMainLooper()) finish() else main.post(finish)
     }
 }
