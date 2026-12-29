@@ -1,0 +1,14 @@
+[
+  {"id":"sea_beach","title":"Sea Beach","file":"scenes/spiaggia_di_mondello.jpg","author":"Greg Zaal","source":"https://polyhaven.com/a/spiaggia_di_mondello","license":"CC0 1.0"},
+  {"id":"above_clouds","title":"Above the Clouds","file":"scenes/wasteland_clouds_puresky.jpg","author":"Poly Haven","source":"https://polyhaven.com/a/wasteland_clouds_puresky","license":"CC0 1.0"},
+  {"id":"snowy_city","title":"Snowy City","file":"scenes/winter_evening.jpg","author":"Poly Haven","source":"https://polyhaven.com/a/winter_evening","license":"CC0 1.0"},
+  {"id":"skyscraper_rooftop","title":"Skyscraper Rooftop","file":"scenes/homecoming_center_rooftop.jpg","author":"Poly Haven","source":"https://polyhaven.com/a/homecoming_center_rooftop","license":"CC0 1.0"},
+  {"id":"riverside","title":"Riverside","file":"scenes/monbachtal_riverbank.jpg","author":"Poly Haven","source":"https://polyhaven.com/a/monbachtal_riverbank","license":"CC0 1.0"},
+  {"id":"mountain_top","title":"Mountain Top","file":"scenes/kloppenheim_06.jpg","author":"Greg Zaal","source":"https://polyhaven.com/a/kloppenheim_06","license":"CC0 1.0"},
+  {"id":"forest","title":"Forest","file":"scenes/je_gray_02.jpg","author":"Jarod Guest","source":"https://polyhaven.com/a/je_gray_02","license":"CC0 1.0"},
+  {"id":"night_city","title":"Night City","file":"scenes/shanghai_bund.jpg","author":"Poly Haven","source":"https://polyhaven.com/a/shanghai_bund","license":"CC0 1.0"},
+  {"id":"starry_sky","title":"Starry Sky","file":"scenes/satara_night_no_lamps.jpg","author":"Poly Haven","source":"https://polyhaven.com/a/satara_night_no_lamps","license":"CC0 1.0"},
+  {"id":"desert_sunset","title":"Desert Sunset","file":"scenes/rogland_sunset.jpg","author":"Poly Haven","source":"https://polyhaven.com/a/rogland_sunset","license":"CC0 1.0"},
+  {"id":"waterfall","title":"Waterfall","file":"scenes/crystal_falls.jpg","author":"Poly Haven","source":"https://polyhaven.com/a/crystal_falls","license":"CC0 1.0"},
+  {"id":"cozy_theater","title":"Cozy Home Theater","file":"scenes/pretville_cinema.jpg","author":"Poly Haven","source":"https://polyhaven.com/a/pretville_cinema","license":"CC0 1.0"}
+]
