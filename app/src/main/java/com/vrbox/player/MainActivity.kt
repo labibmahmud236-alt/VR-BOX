@@ -654,12 +654,17 @@ class MainActivity : AppCompatActivity() {
             dlg.dismiss()
         }
         Thread {
-            val file = updateManager.downloadApk(info, { p ->
+            val t0 = android.os.SystemClock.elapsedRealtime()
+            val file = updateManager.downloadApk(info, { p, done, total ->
                 runOnUiThread {
                     if (!cancel.get()) {
                         val pct = (p * 100).toInt().coerceIn(0, 100)
+                        val secs = ((android.os.SystemClock.elapsedRealtime() - t0).coerceAtLeast(1)) / 1000f
+                        val mbps = done / 1048576f / secs
                         bar.progress = pct
-                        label.text = "Downloaded $pct%"
+                        val sizeText = if (total > 0) String.format(Locale.US, " (%.0f / %.0f MB)", done / 1048576f, total / 1048576f) else ""
+                        label.text = String.format(Locale.US, "Downloaded %d%%%s — %.1f MB/s", pct, sizeText, mbps)
+                        if (pct >= 100) label.text = "Download complete. Checking the file…"
                     }
                 }
             }, cancel)

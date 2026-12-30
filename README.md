@@ -10,6 +10,16 @@ ExoPlayer · Mozilla GeckoView (Firefox engine) · CameraX · minSdk 26 (Android
 
 ---
 
+## Version 1.3.0 changes
+
+* **Faster update download.** The updater now downloads the APK (~190 MB) over 6 parallel HTTP
+  range connections at the same time instead of one connection. Each part retries from the
+  byte where it stopped, so a dropped connection does not restart the whole file. It first asks
+  the server whether range requests work; if not, it falls back to one resumable stream.
+* The download window now shows downloaded MB, total MB and the current speed (MB/s).
+* The finished file is still checked against the release asset size before the installer opens.
+* Not device-tested, like the rest of the app — see the test status below.
+
 ## Version 1.2.0 changes
 
 * **Your own background pictures.** The Backgrounds page now has a **My picture / Add picture**
@@ -57,7 +67,8 @@ ExoPlayer · Mozilla GeckoView (Firefox engine) · CameraX · minSdk 26 (Android
 
 **This project was compiled and packaged in a cloud build machine. It has NOT been run on a
 real phone or in a real VR box.** There was no device and no emulator available while it was
-written. Version 1.2.0 adds custom background pictures, multi-screen windows with move / resize
+written. Version 1.3.0 speeds up the update download (parallel range requests). Version 1.2.0
+added custom background pictures, multi-screen windows with move / resize
 handles, the arrow pointer, air scroll and Bluetooth mouse control — all checked by code reading
 and clean debug + release builds only, not on a device. That means:
 
@@ -302,8 +313,10 @@ VR Box Player updates itself from its own GitHub Releases page
 2. When the release is newer, the **Update available** window opens: version, size, what's new,
    and **Update now** / **Later**. "Later" closes the window; the next launch offers it again.
 3. **Update now** downloads the APK to
-   `Android/data/com.vrbox.player/files/Download/updates/` with a progress bar (no storage
-   permission needed) and checks the downloaded size against the release asset.
+   `Android/data/com.vrbox.player/files/Download/updates/` with a progress bar, downloaded MB
+   and speed (no storage permission needed). Since v1.3.0 it uses 6 parallel HTTP range
+   connections, so the large APK arrives faster; each part retries from its last byte. The
+   downloaded size is checked against the release asset before the installer opens.
 4. The first time, Android asks to allow "install unknown apps" for VR Box Player; the app
    opens that settings page, and when you come back it continues automatically.
 5. Android's installer opens. Tap **Install** and the app is replaced in place — inside the app,
